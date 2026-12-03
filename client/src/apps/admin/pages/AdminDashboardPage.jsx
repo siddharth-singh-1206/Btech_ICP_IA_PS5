@@ -25,6 +25,8 @@ export default function AdminDashboardPage() {
   const [socketError, setSocketError] = useState('');
   const [notice, setNotice] = useState('');
   const [savingSettings, setSavingSettings] = useState(false);
+  const [selectedCaptain, setSelectedCaptain] = useState(null);
+  const [rejectReasonById, setRejectReasonById] = useState({});
 
   const refresh = useCallback(async () => {
     setError('');
@@ -87,7 +89,12 @@ export default function AdminDashboardPage() {
     setError('');
     try {
       if (action === 'approve' || action === 'reject') {
-        await adminApi.updateApproval(captain.id, action === 'approve' ? 'APPROVED' : 'REJECTED');
+        const reason = action === 'reject' ? rejectReasonById[captain.id] || '' : undefined;
+        await adminApi.updateApproval(
+          captain.id,
+          action === 'approve' ? 'APPROVED' : 'REJECTED',
+          reason
+        );
       } else {
         await adminApi.setBlocked(captain.id, action === 'block');
       }
@@ -98,7 +105,18 @@ export default function AdminDashboardPage() {
         unblock: 'unblocked',
       }[action];
       setNotice(`Captain ${message}.`);
+      if (selectedCaptain?.id === captain.id) setSelectedCaptain(null);
       await refresh();
+    } catch (requestError) {
+      setError(requestError.message);
+    }
+  }
+
+  async function inspectCaptain(captain) {
+    setError('');
+    try {
+      const result = await adminApi.captainDetail(captain.id);
+      setSelectedCaptain(result.captain || captain);
     } catch (requestError) {
       setError(requestError.message);
     }
@@ -171,7 +189,38 @@ export default function AdminDashboardPage() {
       </section>
 
       <div className="grid gap-6 xl:grid-cols-[1.4fr_1fr]">
-        <section className="rounded-2xl bg-white p-5 shadow-sm">
+        {selectedCaptain && (
+        <section className="rounded-2xl border border-gray-300 bg-white p-5 shadow-md space-y-3">
+          <div className="flex items-center justify-between">
+            <h2 className="text-lg font-black">Application Review: {selectedCaptain.name || selectedCaptain.id}</h2>
+            <button onClick={() => setSelectedCaptain(null)} className="rounded-lg border border-gray-300 px-3 py-1 text-xs font-bold">Close</button>
+          </div>
+          <p className="text-sm text-gray-700">{selectedCaptain.email} · {selectedCaptain.phone}</p>
+          <p className="text-sm text-gray-700">
+            Vehicle: {selectedCaptain.vehicleNumber} · {selectedCaptain.vehicleModel} ({selectedCaptain.vehicleColour})
+          </p>
+          <p className="text-xs text-gray-500">
+            Submitted: {selectedCaptain.createdAt ? new Date(selectedCaptain.createdAt).toLocaleString() : '—'}
+            {selectedCaptain.reviewedAt ? ` · Reviewed: ${new Date(selectedCaptain.reviewedAt).toLocaleString()}` : ''}
+          </p>
+          {selectedCaptain.drivingLicence?.dataUrl && (
+            <div className="space-y-1">
+              <p className="text-xs font-bold uppercase text-gray-500">
+                Driving Licence ({selectedCaptain.drivingLicence.fileName})
+              </p>
+              {selectedCaptain.drivingLicence.contentType?.startsWith('image/') ? (
+                <img src={selectedCaptain.drivingLicence.dataUrl} alt="Driving licence" className="max-h-64 rounded-xl border border-gray-200" />
+              ) : (
+                <a href={selectedCaptain.drivingLicence.dataUrl} download={selectedCaptain.drivingLicence.fileName || 'licence.pdf'} className="inline-block rounded-lg bg-[#FFD400] px-3 py-1.5 text-xs font-bold">
+                  Download Document
+                </a>
+              )}
+            </div>
+          )}
+        </section>
+      )}
+
+      <section className="rounded-2xl bg-white p-5 shadow-sm">
           <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
             <div>
               <h2 className="text-xl font-black">Live operations</h2>
@@ -200,7 +249,38 @@ export default function AdminDashboardPage() {
           ))}
         </section>
 
-        <section className="rounded-2xl bg-white p-5 shadow-sm">
+        {selectedCaptain && (
+        <section className="rounded-2xl border border-gray-300 bg-white p-5 shadow-md space-y-3">
+          <div className="flex items-center justify-between">
+            <h2 className="text-lg font-black">Application Review: {selectedCaptain.name || selectedCaptain.id}</h2>
+            <button onClick={() => setSelectedCaptain(null)} className="rounded-lg border border-gray-300 px-3 py-1 text-xs font-bold">Close</button>
+          </div>
+          <p className="text-sm text-gray-700">{selectedCaptain.email} · {selectedCaptain.phone}</p>
+          <p className="text-sm text-gray-700">
+            Vehicle: {selectedCaptain.vehicleNumber} · {selectedCaptain.vehicleModel} ({selectedCaptain.vehicleColour})
+          </p>
+          <p className="text-xs text-gray-500">
+            Submitted: {selectedCaptain.createdAt ? new Date(selectedCaptain.createdAt).toLocaleString() : '—'}
+            {selectedCaptain.reviewedAt ? ` · Reviewed: ${new Date(selectedCaptain.reviewedAt).toLocaleString()}` : ''}
+          </p>
+          {selectedCaptain.drivingLicence?.dataUrl && (
+            <div className="space-y-1">
+              <p className="text-xs font-bold uppercase text-gray-500">
+                Driving Licence ({selectedCaptain.drivingLicence.fileName})
+              </p>
+              {selectedCaptain.drivingLicence.contentType?.startsWith('image/') ? (
+                <img src={selectedCaptain.drivingLicence.dataUrl} alt="Driving licence" className="max-h-64 rounded-xl border border-gray-200" />
+              ) : (
+                <a href={selectedCaptain.drivingLicence.dataUrl} download={selectedCaptain.drivingLicence.fileName || 'licence.pdf'} className="inline-block rounded-lg bg-[#FFD400] px-3 py-1.5 text-xs font-bold">
+                  Download Document
+                </a>
+              )}
+            </div>
+          )}
+        </section>
+      )}
+
+      <section className="rounded-2xl bg-white p-5 shadow-sm">
           <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
             <h2 className="text-xl font-black">Captain management</h2>
             <select value={approvalFilter} onChange={(event) => setApprovalFilter(event.target.value)} className="rounded-lg border border-gray-300 p-2 text-sm">
@@ -226,10 +306,23 @@ export default function AdminDashboardPage() {
                       {captain.vehicleNumber} · {captain.vehicleModel} · {captain.vehicleColour}
                     </p>
                     <p className="mt-1 text-xs text-gray-500">Availability: {captain.status}</p>
+                    {captain.rejectionReason && (
+                      <p className="mt-1 text-xs text-red-600">Reason: {captain.rejectionReason}</p>
+                    )}
                   </div>
                   <span className="rounded-full bg-gray-100 px-2.5 py-1 text-xs font-bold">{approvalStatus}</span>
                 </div>
+                {captain.approvalStatus === 'PENDING' && (
+                  <input
+                    type="text"
+                    value={rejectReasonById[captain.id] || ''}
+                    onChange={(e) => setRejectReasonById({ ...rejectReasonById, [captain.id]: e.target.value })}
+                    placeholder="Optional rejection reason"
+                    className="mt-2.5 min-h-9 w-full rounded-lg border border-gray-300 px-2.5 text-xs"
+                  />
+                )}
                 <div className="mt-3 flex flex-wrap gap-2">
+                  <button onClick={() => inspectCaptain(captain)} className="rounded-lg border border-gray-300 px-3 py-2 text-sm font-bold">Review</button>
                   {!captain.isBlocked && captain.approvalStatus !== 'APPROVED' && (
                     <button onClick={() => captainAction(captain, 'approve')} className="rounded-lg bg-green-600 px-3 py-2 text-sm font-bold text-white">Approve</button>
                   )}
@@ -250,6 +343,37 @@ export default function AdminDashboardPage() {
           </div>
         </section>
       </div>
+
+      {selectedCaptain && (
+        <section className="rounded-2xl border border-gray-300 bg-white p-5 shadow-md space-y-3">
+          <div className="flex items-center justify-between">
+            <h2 className="text-lg font-black">Application Review: {selectedCaptain.name || selectedCaptain.id}</h2>
+            <button onClick={() => setSelectedCaptain(null)} className="rounded-lg border border-gray-300 px-3 py-1 text-xs font-bold">Close</button>
+          </div>
+          <p className="text-sm text-gray-700">{selectedCaptain.email} · {selectedCaptain.phone}</p>
+          <p className="text-sm text-gray-700">
+            Vehicle: {selectedCaptain.vehicleNumber} · {selectedCaptain.vehicleModel} ({selectedCaptain.vehicleColour})
+          </p>
+          <p className="text-xs text-gray-500">
+            Submitted: {selectedCaptain.createdAt ? new Date(selectedCaptain.createdAt).toLocaleString() : '—'}
+            {selectedCaptain.reviewedAt ? ` · Reviewed: ${new Date(selectedCaptain.reviewedAt).toLocaleString()}` : ''}
+          </p>
+          {selectedCaptain.drivingLicence?.dataUrl && (
+            <div className="space-y-1">
+              <p className="text-xs font-bold uppercase text-gray-500">
+                Driving Licence ({selectedCaptain.drivingLicence.fileName})
+              </p>
+              {selectedCaptain.drivingLicence.contentType?.startsWith('image/') ? (
+                <img src={selectedCaptain.drivingLicence.dataUrl} alt="Driving licence" className="max-h-64 rounded-xl border border-gray-200" />
+              ) : (
+                <a href={selectedCaptain.drivingLicence.dataUrl} download={selectedCaptain.drivingLicence.fileName || 'licence.pdf'} className="inline-block rounded-lg bg-[#FFD400] px-3 py-1.5 text-xs font-bold">
+                  Download Document
+                </a>
+              )}
+            </div>
+          )}
+        </section>
+      )}
 
       <section className="rounded-2xl bg-white p-5 shadow-sm">
         <h2 className="mb-4 text-xl font-black">Pricing settings</h2>

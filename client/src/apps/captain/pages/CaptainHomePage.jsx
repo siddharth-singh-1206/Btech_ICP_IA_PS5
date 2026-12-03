@@ -15,6 +15,7 @@ function getCaptainStatus(captain) {
 export default function CaptainHomePage() {
   const navigate = useNavigate();
   const [captain, setCaptain] = useState(null);
+  const [earningsSummary, setEarningsSummary] = useState(null);
   const [position, setPosition] = useState(null);
   const [offer, setOffer] = useState(null);
   const [message, setMessage] = useState('');
@@ -26,8 +27,12 @@ export default function CaptainHomePage() {
 
   const refreshCaptain = useCallback(async () => {
     try {
-      const result = await captainApi.me();
+      const [result, earnResult] = await Promise.all([
+        captainApi.me(),
+        captainApi.earnings().catch(() => null),
+      ]);
       setCaptain(result.captain);
+      if (earnResult) setEarningsSummary(earnResult);
       const coordinates = result.captain?.location?.coordinates;
       if (Array.isArray(coordinates) && coordinates.length === 2 && coordinates.some((coordinate) => coordinate !== 0)) {
         const location = {
@@ -98,7 +103,20 @@ export default function CaptainHomePage() {
     socket.on('offer:new', handleOffer);
     if (socket.connected) handleConnect();
 
+    captainApi.pendingOffer()
+      .then((res) => {
+        if (res?.offer) handleOffer(res.offer);
+      })
+      .catch(() => {});
+
+    const heartbeat = window.setInterval(() => {
+      if (latestLocationRef.current && socket.connected) {
+        sendLocation(socket, latestLocationRef.current, true);
+      }
+    }, 20000);
+
     return () => {
+      window.clearInterval(heartbeat);
       socket.off('connect', handleConnect);
       socket.off('disconnect', handleDisconnect);
       socket.off('connect_error', handleConnectError);
@@ -137,9 +155,9 @@ export default function CaptainHomePage() {
       return;
     }
 
-    const updateAvailability = async () => {
+    const updateAvailability = async (location = null) => {
       try {
-        const result = await captainApi.setAvailability(nextIsOnline);
+        const result = await captainApi.setAvailability(nextIsOnline, location);
         setCaptain(result.captain);
       } catch (error) {
         setMessage(error.message);
@@ -164,12 +182,18 @@ export default function CaptainHomePage() {
         };
         latestLocationRef.current = location;
         setPosition(location);
-        updateAvailability();
+        updateAvailability(location);
       },
       () => setMessage('Location permission is needed to go online.'),
       { enableHighAccuracy: true, timeout: 10000 }
     );
   }
+
+  const handleOfferExpired = useCallback(() => {
+    setOffer(null);
+    setAccepting(false);
+    setMessage('This offer expired. Please wait for another request.');
+  }, []);
 
   function respondToOffer(eventName) {
     if (!offer || !socketRef.current?.connected || accepting) return;
@@ -193,12 +217,6 @@ export default function CaptainHomePage() {
           }
           return;
         }
-
-        const handleOfferExpired = useCallback(() => {
-          setOffer(null);
-          setAccepting(false);
-          setMessage('This offer expired. Please wait for another request.');
-        }, []);
 
         if (eventName === 'offer:decline') {
           setOffer(null);
@@ -248,9 +266,30 @@ export default function CaptainHomePage() {
           Dispatch connection: {socketConnected ? 'Connected' : 'Connecting…'}
         </p>
       )}
+      {captain?.activeRideId && (
+        <div className="rounded-2xl bg-[#111111] text-[#FFFFFF] p-4 flex items-center justify-between gap-3">
+          <div>
+            <p className="text-xs font-bold uppercase text-[#FFD400]">Active Ride Assigned</p>
+            <p className="text-sm font-semibold">Ride #{String(captain.activeRideId).slice(-6)}</p>
+          </div>
+          <button
+            type="button"
+            onClick={() => navigate(`/captain/ride/${captain.activeRideId}`)}
+            className="rounded-xl bg-[#FFD400] px-4 py-2.5 text-sm font-black text-[#111111]"
+          >
+            Open Active Ride →
+          </button>
+        </div>
+      )}
       <section className="grid gap-4 sm:grid-cols-3">
         <div className="rounded-2xl bg-white p-5"><p className="text-sm text-gray-500">Status</p><p className="mt-1 text-xl font-black">{status}</p></div>
-        <div className="rounded-2xl bg-white p-5"><p className="text-sm text-gray-500">Today’s earnings</p><p className="mt-1 text-xl font-black">Unavailable</p><a className="text-sm underline" href="/captain/earnings">View earnings</a></div>
+        <div className="rounded-2xl bg-white p-5">
+          <p className="text-sm text-gray-500">Wallet / Earnings</p>
+          <p className="mt-1 text-xl font-black">
+            {earningsSummary ? `₹${Number(earningsSummary.totalEarnings || 0).toFixed(0)}` : '₹0'}
+          </p>
+          <a className="text-sm underline" href="/captain/earnings">View earnings</a>
+        </div>
         <div className="rounded-2xl bg-white p-5"><p className="text-sm text-gray-500">Rating</p><p className="mt-1 text-xl font-black">★ {captain?.rating ?? '—'}</p></div>
       </section>
       <section className="rounded-2xl bg-white p-4">

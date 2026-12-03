@@ -1,7 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { useLocation, useNavigate, useParams } from 'react-router-dom';
 import RouteMap from '../components/RouteMap.jsx';
-import { cancelRide, getRideById } from '../services/rideService.js';
+import { cancelRide, getRideById, payForRide, submitRideRating } from '../services/rideService.js';
 import { createSocketClient, getAuthToken } from '../../../services/api.js';
 import { fetchRoute } from '../../../map/Routing.js';
 import { formatDurationMin, isValidPoint, normalizePoint } from '../../../map/MapUtils.js';
@@ -67,6 +67,12 @@ export default function ActiveRide() {
   const [isCancelling, setIsCancelling] = useState(false);
   const [cancelError, setCancelError] = useState('');
   const [cancelSuccess, setCancelSuccess] = useState('');
+  const [isPaying, setIsPaying] = useState(false);
+  const [paymentMessage, setPaymentMessage] = useState('');
+  const [ratingValue, setRatingValue] = useState(5);
+  const [ratingComment, setRatingComment] = useState('');
+  const [isSubmittingRating, setIsSubmittingRating] = useState(false);
+  const [ratingMessage, setRatingMessage] = useState('');
   const [socketStatus, setSocketStatus] = useState('connecting');
   const [liveCaptainLocation, setLiveCaptainLocation] = useState(null);
   const [lastLocationAt, setLastLocationAt] = useState(null);
@@ -251,6 +257,37 @@ export default function ActiveRide() {
   const isTerminalFailure = currentStatus === 'CANCELLED' || currentStatus === 'NO_CAPTAIN';
   const canCancel = CANCELLABLE_STATUSES.has(currentStatus);
 
+  async function handlePayRide() {
+    if (isPaying || currentStatus !== 'COMPLETED') return;
+    setIsPaying(true);
+    setPaymentMessage('');
+    try {
+      const res = await payForRide(rideId, { paymentMethod: paymentDisplay || 'CASH' });
+      if (res?.ride) setRide(res.ride);
+      else loadRide();
+      setPaymentMessage('Payment confirmed.');
+    } catch (err) {
+      setPaymentMessage(err?.message || 'Unable to process payment.');
+    } finally {
+      setIsPaying(false);
+    }
+  }
+
+  async function handleRateRide(e) {
+    e.preventDefault();
+    if (isSubmittingRating || currentStatus !== 'COMPLETED') return;
+    setIsSubmittingRating(true);
+    setRatingMessage('');
+    try {
+      await submitRideRating(rideId, { rating: ratingValue, comment: ratingComment });
+      setRatingMessage('Thank you for rating your captain!');
+    } catch (err) {
+      setRatingMessage(err?.message || 'Unable to submit rating.');
+    } finally {
+      setIsSubmittingRating(false);
+    }
+  }
+
   async function handleConfirmCancel() {
     if (!canCancel || isCancelling) return;
 
@@ -323,7 +360,7 @@ export default function ActiveRide() {
           <div className="flex gap-2">
             <button
               type="button"
-              onClick={loadRide}
+              onClick={() => loadRide()}
               className="flex-1 min-h-[46px] rounded-2xl bg-[#FFD400] text-[#111111] font-bold text-sm hover:brightness-95 transition"
             >
               Retry
@@ -423,7 +460,7 @@ export default function ActiveRide() {
                 <span>{error}</span>
                 <button
                   type="button"
-                  onClick={loadRide}
+                  onClick={() => loadRide()}
                   className="font-bold underline shrink-0"
                 >
                   Retry
@@ -584,7 +621,7 @@ export default function ActiveRide() {
               </div>
               <button
                 type="button"
-                onClick={loadRide}
+                onClick={() => loadRide()}
                 className="min-h-[38px] px-3 rounded-xl bg-neutral-100 text-xs font-semibold text-[#111111] hover:bg-neutral-200 transition"
               >
                 Refresh Status
@@ -607,6 +644,65 @@ export default function ActiveRide() {
                 className="px-3.5 py-2.5 rounded-xl bg-[#DC2626]/10 border border-[#DC2626]/30 text-xs font-medium text-[#DC2626]"
               >
                 {cancelError}
+              </div>
+            )}
+
+            {/* Completed Ride: Payment & Rating */}
+            {currentStatus === 'COMPLETED' && (
+              <div className="rounded-2xl border border-neutral-200 bg-neutral-50 p-3.5 space-y-3">
+                <div className="flex items-center justify-between gap-2">
+                  <div>
+                    <p className="text-xs font-bold text-[#111111]">
+                      Payment Status: {ride?.paymentStatus || 'PENDING'}
+                    </p>
+                    {paymentMessage && <p className="text-xs text-[#16A34A] mt-0.5">{paymentMessage}</p>}
+                  </div>
+                  {ride?.paymentStatus !== 'PAID' && (
+                    <button
+                      type="button"
+                      onClick={handlePayRide}
+                      disabled={isPaying}
+                      className="min-h-[38px] px-3.5 rounded-xl bg-[#111111] text-[#FFD400] text-xs font-bold disabled:opacity-50"
+                    >
+                      {isPaying ? 'Paying...' : `Pay (${paymentDisplay || 'CASH'})`}
+                    </button>
+                  )}
+                </div>
+
+                <form onSubmit={handleRateRide} className="border-t border-neutral-200 pt-3 space-y-2">
+                  <div className="flex items-center justify-between">
+                    <label htmlFor="ride-rating-select" className="text-xs font-semibold">
+                      Rate your captain
+                    </label>
+                    <select
+                      id="ride-rating-select"
+                      value={ratingValue}
+                      onChange={(e) => setRatingValue(Number(e.target.value))}
+                      className="text-xs border border-neutral-300 rounded-lg px-2 py-1 bg-white"
+                    >
+                      {[5, 4, 3, 2, 1].map((n) => (
+                        <option key={n} value={n}>{n} ★</option>
+                      ))}
+                    </select>
+                  </div>
+                  <div className="flex gap-2">
+                    <input
+                      type="text"
+                      value={ratingComment}
+                      onChange={(e) => setRatingComment(e.target.value)}
+                      placeholder="Optional feedback"
+                      className="flex-1 text-xs border border-neutral-300 rounded-xl px-3 py-2 bg-white"
+                    />
+                    <button
+                      type="submit"
+                      disabled={isSubmittingRating}
+                      className="px-3.5 py-2 rounded-xl bg-[#FFD400] text-[#111111] text-xs font-bold disabled:opacity-50"
+                    >
+                      {isSubmittingRating ? 'Saving...' : 'Submit'}
+                    </button>
+                  </div>
+                  {ratingMessage && <p className="text-xs font-medium text-[#111111]">{ratingMessage}</p>}
+                </form>
               </div>
             )}
 

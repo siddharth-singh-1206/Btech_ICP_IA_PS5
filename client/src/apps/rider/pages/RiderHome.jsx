@@ -12,6 +12,7 @@ import {
   searchLocations,
 } from '../../../map/MapUtils.js';
 import { fetchRoute } from '../../../map/Routing.js';
+import { getNearbyCaptains } from '../services/rideService.js';
 
 const ESTIMATE_STORAGE_KEY = 'rapido_fare_estimate_state';
 
@@ -46,6 +47,7 @@ export default function RiderHome() {
 
   const [routeInfo, setRouteInfo] = useState(null);
   const [isRouting, setIsRouting] = useState(false);
+  const [nearbyCaptains, setNearbyCaptains] = useState([]);
   const [statusMessage, setStatusMessage] = useState('');
 
   const destinationInputRef = useRef(null);
@@ -122,6 +124,35 @@ export default function RiderHome() {
       controller.abort();
     };
   }, [dropAddress, dropPoint]);
+
+  // Fetch actual nearby online captains around pickup point
+  useEffect(() => {
+    if (!isValidPoint(pickupPoint)) {
+      setNearbyCaptains([]);
+      return;
+    }
+
+    let active = true;
+    const controller = new AbortController();
+
+    async function loadNearby() {
+      try {
+        const list = await getNearbyCaptains(pickupPoint, { signal: controller.signal });
+        if (active) setNearbyCaptains(list);
+      } catch {
+        if (active) setNearbyCaptains([]);
+      }
+    }
+
+    loadNearby();
+    const interval = setInterval(loadNearby, 15000);
+
+    return () => {
+      active = false;
+      controller.abort();
+      clearInterval(interval);
+    };
+  }, [pickupPoint]);
 
   // Fetch OSRM route whenever both pickup and destination coordinates are set
   useEffect(() => {
@@ -325,10 +356,14 @@ export default function RiderHome() {
             </div>
           </div>
 
-          <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-white/10 text-xs font-medium text-[#FFFFFF]">
+          <button
+            type="button"
+            onClick={() => navigate('/rider/history')}
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full bg-white/10 hover:bg-white/20 text-xs font-semibold text-[#FFFFFF] transition"
+          >
             <span className="w-2 h-2 rounded-full bg-[#FFD400]" aria-hidden="true" />
-            Rider
-          </span>
+            Rides &amp; Wallet
+          </button>
         </div>
       </header>
 
@@ -342,12 +377,21 @@ export default function RiderHome() {
           <RouteMap
             pickup={pickupPoint}
             drop={dropPoint}
+            nearbyCaptains={nearbyCaptains}
             routeGeometry={routeInfo?.geometry || []}
             isFallbackRoute={Boolean(routeInfo?.isFallback)}
             onPickupDragEnd={resolveAndSetPickup}
             onDropDragEnd={resolveAndSetDrop}
             onMapClick={handleMapClick}
           />
+
+          {isValidPoint(pickupPoint) && (
+            <div className="absolute bottom-4 left-3 z-10 px-3 py-1.5 rounded-full bg-[#111111]/90 text-[#FFD400] text-[11px] font-bold shadow-md">
+              {nearbyCaptains.length > 0
+                ? `${nearbyCaptains.length} bike${nearbyCaptains.length > 1 ? 's' : ''} nearby`
+                : 'No bikes online nearby'}
+            </div>
+          )}
 
           {/* Tap-to-Set Mode Pill */}
           <div className="absolute top-3 left-3 z-10 inline-flex items-center rounded-full bg-[#FFFFFF]/95 border border-neutral-300 shadow-md p-1 text-[11px] font-semibold">

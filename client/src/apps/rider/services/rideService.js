@@ -32,8 +32,8 @@ function normalizeEstimateResponse(payload) {
   const breakdown = rawBreakdown
     ? {
         baseFare: rawBreakdown.baseFare ?? null,
-        distanceFare: rawBreakdown.distanceFare ?? null,
-        timeFare: rawBreakdown.timeFare ?? null,
+        distanceFare: rawBreakdown.distanceFare ?? rawBreakdown.distanceCharge ?? null,
+        timeFare: rawBreakdown.timeFare ?? rawBreakdown.timeCharge ?? null,
         surgeAmount: rawBreakdown.surgeAmount ?? null,
         discount: rawBreakdown.discount ?? null,
       }
@@ -62,16 +62,26 @@ export function isEstimateExpired(estimate) {
  * Requests a fare estimate from the backend using the shared Axios client.
  * Never calculates or mocks fares on the client.
  */
-export async function requestFareEstimate({ pickup, drop }, options = {}) {
+export async function requestFareEstimate({ pickup, drop, distanceKm, durationMin }, options = {}) {
   const payload = {
     pickup: formatLocationPayload(pickup, 'pickup'),
     drop: formatLocationPayload(drop, 'drop'),
   };
+  if (typeof distanceKm === 'number' && Number.isFinite(distanceKm) && distanceKm >= 0) {
+    payload.distanceKm = distanceKm;
+  }
+  if (typeof durationMin === 'number' && Number.isFinite(durationMin) && durationMin > 0) {
+    payload.durationMin = durationMin;
+  }
 
   try {
-    const response = await api.post(FARE_ESTIMATE_ENDPOINT, payload, {
-      signal: options?.signal,
-    });
+    const response = await api.post(
+      FARE_ESTIMATE_ENDPOINT,
+      payload,
+      options?.signal && typeof options.signal.addEventListener === 'function'
+        ? { signal: options.signal }
+        : {}
+    );
     return normalizeEstimateResponse(response);
   } catch (err) {
     if (err?.code === 'ESTIMATE_EXPIRED' || err?.status === 410) {
@@ -193,9 +203,12 @@ export async function getRideById(rideId, options = {}) {
   }
 
   try {
-    const response = await api.get(`${CREATE_RIDE_ENDPOINT}/${encodeURIComponent(id)}`, {
-      signal: options?.signal,
-    });
+    const response = await api.get(
+      `${CREATE_RIDE_ENDPOINT}/${encodeURIComponent(id)}`,
+      options?.signal && typeof options.signal.addEventListener === 'function'
+        ? { signal: options.signal }
+        : {}
+    );
     return normalizeRideDetailsResponse(response);
   } catch (err) {
     if (err?.status === 404 || err?.code === 'NOT_FOUND') {
@@ -252,4 +265,51 @@ export async function cancelRide(rideId) {
   } finally {
     activeCancelRideIds.delete(id);
   }
+}
+
+export async function getRideHistory(params = {}, options = {}) {
+  const response = await api.get(`${CREATE_RIDE_ENDPOINT}/history`, {
+    params,
+    signal: options?.signal,
+  });
+  return response?.data ?? response;
+}
+
+export async function payForRide(rideId, { paymentMethod } = {}) {
+  const id = String(rideId || '').trim();
+  if (!id) throw new Error('A valid ride ID is required.');
+  const response = await api.post(`${CREATE_RIDE_ENDPOINT}/${encodeURIComponent(id)}/pay`, {
+    paymentMethod,
+  });
+  return response?.data ?? response;
+}
+
+export async function submitRideRating(rideId, { rating, comment = '' } = {}) {
+  const id = String(rideId || '').trim();
+  if (!id) throw new Error('A valid ride ID is required.');
+  const response = await api.post(`${CREATE_RIDE_ENDPOINT}/${encodeURIComponent(id)}/rating`, {
+    rating: Number(rating),
+    comment,
+  });
+  return response?.data ?? response;
+}
+
+export async function getWallet(options = {}) {
+  const response = await api.get('/wallet', { signal: options?.signal });
+  return response?.data ?? response;
+}
+
+export async function getNearbyCaptains(point, options = {}) {
+  const normalized = normalizePoint(point);
+  if (!normalized) return [];
+  const response = await api.get('/captains/nearby', {
+    params: {
+      lat: normalized.latitude,
+      lng: normalized.longitude,
+      radiusKm: options?.radiusKm || 6,
+    },
+    signal: options?.signal,
+  });
+  const data = response?.data ?? response;
+  return Array.isArray(data?.captains) ? data.captains : [];
 }

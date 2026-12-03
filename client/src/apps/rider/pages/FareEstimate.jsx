@@ -52,7 +52,15 @@ export default function FareEstimate() {
     setBookingError('');
     setBookingStatus('IDLE');
     try {
-      const result = await requestFareEstimate({ pickup, drop }, { signal });
+      const result = await requestFareEstimate(
+        {
+          pickup,
+          drop,
+          distanceKm: initialRouteInfo?.distanceKm,
+          durationMin: initialRouteInfo?.durationMin,
+        },
+        { signal }
+      );
       setEstimate(result);
     } catch (err) {
       if (err?.name === 'AbortError' || err?.code === 'ERR_CANCELED') {

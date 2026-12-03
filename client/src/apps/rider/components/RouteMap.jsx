@@ -62,6 +62,7 @@ export default function RouteMap({
   pickup,
   drop,
   captain,
+  nearbyCaptains = [],
   routeGeometry = [],
   isFallbackRoute = false,
   onPickupDragEnd,
@@ -342,6 +343,17 @@ export default function RouteMap({
           isStale={Boolean(captain?.isStale)}
         />
       )}
+      {mapInstance && !captainPoint && Array.isArray(nearbyCaptains) && nearbyCaptains.map((cap) => (
+        <CaptainMarker
+          key={cap.id}
+          map={mapInstance}
+          latitude={cap.latitude}
+          longitude={cap.longitude}
+          name={cap.vehicleModel || 'Nearby Captain'}
+          vehicleModel={cap.distanceKm !== undefined ? `${cap.distanceKm} km away` : ''}
+          heading={cap.heading}
+        />
+      ))}
     </div>
   );
 }
