@@ -4,18 +4,25 @@ import {
   cancelRideHandler,
   completeRideHandler,
   createRideHandler,
+  createShareLinkHandler,
   estimateFareHandler,
+  getPublicTrackedRideHandler,
   getRatingsHandler,
   getRideHandler,
   getRideHistoryHandler,
   markArrivingHandler,
+  openDisputeHandler,
   payRideHandler,
   startRideHandler,
   submitRatingHandler,
+  triggerSosHandler,
   verifyOtpHandler,
 } from '../controllers/ride.controller.js';
 
 const router = Router();
+
+// Public read-only trip tracking (no auth required; token expires when ride ends)
+router.get('/track/:token', getPublicTrackedRideHandler);
 
 router.use(authenticate);
 
@@ -35,9 +42,12 @@ router.post('/:rideId/start', authorize('CAPTAIN'), startRideHandler);
 router.post('/:rideId/complete', authorize('CAPTAIN', 'ADMIN'), completeRideHandler);
 router.post('/:rideId/cancel', authorize('RIDER', 'CAPTAIN', 'ADMIN'), cancelRideHandler);
 
-// Payment & Ratings
+// Payment, Ratings, Share, SOS & Disputes
 router.post('/:rideId/pay', authorize('RIDER', 'CAPTAIN', 'ADMIN'), payRideHandler);
 router.post('/:rideId/rating', authorize('RIDER', 'CAPTAIN'), submitRatingHandler);
 router.get('/:rideId/rating', authorize('RIDER', 'CAPTAIN', 'ADMIN'), getRatingsHandler);
+router.post('/:rideId/share', authorize('RIDER', 'ADMIN'), createShareLinkHandler);
+router.post('/:rideId/sos', authorize('RIDER', 'CAPTAIN'), triggerSosHandler);
+router.post('/:rideId/dispute', authorize('RIDER'), openDisputeHandler);
 
 export default router;

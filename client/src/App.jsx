@@ -9,6 +9,9 @@ import AdminDashboardPage from './apps/admin/pages/AdminDashboardPage.jsx';
 import RiderHome from './apps/rider/pages/RiderHome.jsx';
 import FareEstimate from './apps/rider/pages/FareEstimate.jsx';
 import ActiveRide from './apps/rider/pages/ActiveRide.jsx';
+import RiderHistory from './apps/rider/pages/RiderHistory.jsx';
+import RiderWallet from './apps/rider/pages/RiderWallet.jsx';
+import TrackTrip from './apps/rider/pages/TrackTrip.jsx';
 
 function LoginPage({ onAuth }) {
   const navigate = useNavigate();
@@ -93,6 +96,8 @@ export default function App() {
         <nav className="flex flex-wrap items-center gap-4 text-sm">
           <strong>Rapido-Lite</strong>
           <Link to="/rider">Rider</Link>
+          <Link to="/history">History</Link>
+          <Link to="/wallet">Wallet</Link>
           <Link to="/captain">Captain</Link>
           <Link to="/captain/onboard">Apply as captain</Link>
           <Link to="/admin">Admin</Link>
@@ -144,6 +149,23 @@ export default function App() {
             </ProtectedRoute>
           }
         />
+        <Route
+          path="/history"
+          element={
+            <ProtectedRoute user={user} allowedRoles={['RIDER', 'ADMIN']}>
+              <RiderHistory />
+            </ProtectedRoute>
+          }
+        />
+        <Route
+          path="/wallet"
+          element={
+            <ProtectedRoute user={user} allowedRoles={['RIDER', 'ADMIN']}>
+              <RiderWallet />
+            </ProtectedRoute>
+          }
+        />
+        <Route path="/track/:token" element={<TrackTrip />} />
         <Route
           path="/captain"
           element={

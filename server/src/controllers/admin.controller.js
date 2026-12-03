@@ -4,6 +4,7 @@ import Ride from '../models/Ride.js';
 import User from '../models/User.js';
 import { AppError, sendSuccess } from '../middlewares/error.middleware.js';
 import { isDbConnected } from '../config/db.js';
+import { creditWallet, runWithOptionalTransaction } from '../services/wallet.service.js';
 
 const settingFields = [
   'baseFare',
@@ -238,4 +239,103 @@ export async function updateSettings(req, res) {
     { new: true, upsert: true, runValidators: true, setDefaultsOnInsert: true }
   );
   return sendSuccess(res, { settings }, 'Pricing settings updated');
+}
+
+export async function listSosIncidents(_req, res) {
+  requireDatabase();
+  const rides = await Ride.find({ 'sosIncidents.0': { $exists: true } })
+    .select('riderId captainId pickup drop status sosIncidents')
+    .sort({ updatedAt: -1 })
+    .limit(50)
+    .lean();
+
+  const incidents = rides.flatMap((r) =>
+    (r.sosIncidents || []).map((inc) => ({
+      rideId: String(r._id),
+      rideStatus: r.status,
+      pickup: r.pickup,
+      drop: r.drop,
+      ...inc,
+    }))
+  );
+  return sendSuccess(res, { incidents }, 'SOS incidents retrieved');
+}
+
+export async function listDisputes(_req, res) {
+  requireDatabase();
+  const rides = await Ride.find({ 'dispute.status': { $in: ['OPEN', 'RESOLVED_REFUNDED', 'RESOLVED_REJECTED'] } })
+    .populate('riderId', 'name email phone')
+    .select('riderId captainId pickup drop fare finalFare paymentStatus dispute completedAt')
+    .sort({ 'dispute.reportedAt': -1 })
+    .limit(50)
+    .lean();
+
+  return sendSuccess(
+    res,
+    { disputes: rides.map((r) => ({ rideId: String(r._id), ...r })) },
+    'Ride disputes retrieved'
+  );
+}
+
+export async function refundDispute(req, res) {
+  requireDatabase();
+  const { rideId } = req.params;
+  const ride = await Ride.findById(rideId);
+  if (!ride) throw new AppError(404, 'NOT_FOUND', 'Ride not found');
+  if (!ride.dispute || ride.dispute.status !== 'OPEN') {
+    throw new AppError(409, 'REFUND_NOT_ELIGIBLE', `Dispute is ${ride.dispute?.status || 'NONE'}, cannot refund`);
+  }
+  if (ride.paymentStatus === 'REFUNDED') {
+    throw new AppError(409, 'ALREADY_REFUNDED', 'This ride has already been refunded');
+  }
+
+  const refundAmount = Number(req.body?.amount ?? ride.finalFare ?? ride.fare ?? 0);
+  if (!Number.isFinite(refundAmount) || refundAmount <= 0) {
+    throw new AppError(400, 'VALIDATION_ERROR', 'Refund amount must be positive');
+  }
+
+  const now = new Date();
+  const result = await runWithOptionalTransaction(async (session) => {
+    const opts = session ? { new: true, session } : { new: true };
+    const updatedRide = await Ride.findOneAndUpdate(
+      { _id: rideId, 'dispute.status': 'OPEN', paymentStatus: { $ne: 'REFUNDED' } },
+      {
+        $set: {
+          paymentStatus: 'REFUNDED',
+          'dispute.status': 'RESOLVED_REFUNDED',
+          'dispute.resolvedAt': now,
+          'dispute.resolvedBy': req.user._id,
+          'dispute.refundAmount': refundAmount,
+        },
+      },
+      opts
+    );
+
+    if (!updatedRide) {
+      throw new AppError(409, 'ALREADY_REFUNDED', 'Dispute was already resolved or refunded');
+    }
+
+    const credit = await creditWallet({
+      userId: updatedRide.riderId,
+      role: 'RIDER',
+      amount: refundAmount,
+      type: 'REFUND',
+      paymentMethod: 'WALLET',
+      description: `Admin dispute refund for ride ${rideId}`,
+      idempotencyKey: `refund_${rideId}`,
+      rideId: updatedRide._id,
+      riderId: updatedRide.riderId,
+      session,
+    });
+
+    await Ride.updateOne(
+      { _id: rideId },
+      { $set: { 'dispute.refundTransactionId': credit.transaction._id } },
+      session ? { session } : {}
+    );
+
+    return { ride: updatedRide, transaction: credit.transaction };
+  });
+
+  return sendSuccess(res, result, 'Dispute refunded to rider wallet');
 }

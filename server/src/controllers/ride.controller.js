@@ -1,4 +1,7 @@
-import { sendSuccess } from '../middlewares/error.middleware.js';
+import crypto from 'crypto';
+import Ride from '../models/Ride.js';
+import { AppError, sendSuccess } from '../middlewares/error.middleware.js';
+import { emitAdminEvent } from '../services/ride.service.js';
 import { createAndStoreEstimate } from '../services/fare.service.js';
 import { processRidePayment } from '../services/payment.service.js';
 import { getRideRatings, submitRideRating } from '../services/rating.service.js';
@@ -259,6 +262,163 @@ export async function getRatingsHandler(req, res, next) {
 
     const ratings = await getRideRatings({ rideId, actorUser: req.user });
     return sendSuccess(res, { ratings }, 'Ride ratings retrieved');
+  } catch (err) {
+    next(err);
+  }
+}
+
+export async function createShareLinkHandler(req, res, next) {
+  try {
+    const { rideId } = req.params;
+    assertValidObjectId(rideId, 'rideId');
+
+    const ride = await Ride.findById(rideId);
+    if (!ride) throw new AppError(404, 'NOT_FOUND', `Ride ${rideId} not found`);
+    if (req.user.role !== 'ADMIN' && String(ride.riderId) !== String(req.user._id)) {
+      throw new AppError(403, 'FORBIDDEN', 'Only the rider can share this trip');
+    }
+    if (!['SEARCHING', 'ASSIGNED', 'ARRIVING', 'IN_PROGRESS'].includes(ride.status)) {
+      throw new AppError(409, 'INVALID_STATE_TRANSITION', 'Cannot share a ride that has already ended');
+    }
+
+    if (!ride.shareToken) {
+      ride.shareToken = crypto.randomBytes(24).toString('hex');
+      ride.shareTokenExpiresAt = new Date(Date.now() + 24 * 60 * 60 * 1000);
+      await ride.save();
+    }
+
+    return sendSuccess(
+      res,
+      { shareToken: ride.shareToken, trackPath: `/track/${ride.shareToken}` },
+      'Shareable trip link generated'
+    );
+  } catch (err) {
+    next(err);
+  }
+}
+
+export async function getPublicTrackedRideHandler(req, res, next) {
+  try {
+    const { token } = req.params;
+    if (!token || token.length < 16) {
+      throw new AppError(400, 'VALIDATION_ERROR', 'Invalid tracking token');
+    }
+
+    const ride = await Ride.findOne({ shareToken: token })
+      .populate({ path: 'captainId', select: 'vehicleNumber vehicleModel vehicleColour location userId', populate: { path: 'userId', select: 'name' } })
+      .lean();
+
+    if (!ride) {
+      throw new AppError(404, 'NOT_FOUND', 'Tracking link not found');
+    }
+
+    if (
+      ['COMPLETED', 'CANCELLED', 'NO_CAPTAIN'].includes(ride.status) ||
+      (ride.shareTokenExpiresAt && new Date(ride.shareTokenExpiresAt) <= new Date())
+    ) {
+      throw new AppError(410, 'TRACK_EXPIRED', 'This trip has ended and the tracking link has expired');
+    }
+
+    const captain = ride.captainId
+      ? {
+          firstName: String(ride.captainId.userId?.name || 'Captain').split(' ')[0],
+          vehicleModel: ride.captainId.vehicleModel,
+          vehicleNumber: ride.captainId.vehicleNumber,
+          vehicleColour: ride.captainId.vehicleColour,
+          location: ride.captainId.location,
+        }
+      : null;
+
+    return sendSuccess(
+      res,
+      {
+        trip: {
+          status: ride.status,
+          pickup: ride.pickup,
+          drop: ride.drop,
+          durationMin: ride.durationMin,
+          captain,
+          updatedAt: ride.updatedAt,
+        },
+      },
+      'Live trip tracking details'
+    );
+  } catch (err) {
+    next(err);
+  }
+}
+
+export async function triggerSosHandler(req, res, next) {
+  try {
+    const { rideId } = req.params;
+    assertValidObjectId(rideId, 'rideId');
+
+    const ride = await Ride.findById(rideId);
+    if (!ride) throw new AppError(404, 'NOT_FOUND', `Ride ${rideId} not found`);
+
+    const { lat = null, lng = null, note = 'Emergency SOS triggered' } = req.body || {};
+    const incident = {
+      reportedBy: req.user._id,
+      role: req.user.role,
+      lat: typeof lat === 'number' ? lat : ride.pickup?.lat ?? null,
+      lng: typeof lng === 'number' ? lng : ride.pickup?.lng ?? null,
+      note: String(note || 'Emergency SOS triggered').slice(0, 300),
+      createdAt: new Date(),
+    };
+
+    ride.sosIncidents.push(incident);
+    await ride.save();
+
+    emitAdminEvent('SOS_INCIDENT', {
+      rideId: String(ride._id),
+      incident,
+    });
+
+    return sendSuccess(
+      res,
+      {
+        incident,
+        notice: 'SOS incident logged for platform safety review. This does not place an emergency phone call.',
+      },
+      'SOS incident logged',
+      201
+    );
+  } catch (err) {
+    next(err);
+  }
+}
+
+export async function openDisputeHandler(req, res, next) {
+  try {
+    const { rideId } = req.params;
+    assertValidObjectId(rideId, 'rideId');
+
+    const reason = String(req.body?.reason || '').trim();
+    if (reason.length < 5) {
+      throw new AppError(400, 'VALIDATION_ERROR', 'Dispute reason must be at least 5 characters');
+    }
+
+    const ride = await Ride.findById(rideId);
+    if (!ride) throw new AppError(404, 'NOT_FOUND', `Ride ${rideId} not found`);
+    if (String(ride.riderId) !== String(req.user._id)) {
+      throw new AppError(403, 'FORBIDDEN', 'Only the rider can open a dispute on this ride');
+    }
+    if (ride.status !== 'COMPLETED') {
+      throw new AppError(409, 'INVALID_STATE_TRANSITION', 'Disputes can only be opened for completed rides');
+    }
+    if (ride.dispute?.status && ride.dispute.status !== 'NONE') {
+      throw new AppError(409, 'DISPUTE_EXISTS', `Dispute is already ${ride.dispute.status}`);
+    }
+
+    ride.dispute = {
+      status: 'OPEN',
+      reason,
+      reportedBy: req.user._id,
+      reportedAt: new Date(),
+    };
+    await ride.save();
+
+    return sendSuccess(res, { dispute: ride.dispute }, 'Dispute submitted', 201);
   } catch (err) {
     next(err);
   }

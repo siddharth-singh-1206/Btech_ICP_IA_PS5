@@ -4,7 +4,7 @@ import AdminSettings from '../models/AdminSettings.js';
 import { isDbConnected } from '../config/db.js';
 import { AppError } from '../middlewares/error.middleware.js';
 import { getCaptainModel } from '../utils/captain.utils.js';
-import { estimateEtaMinutes, haversineDistanceKm, isValidCoordinates } from '../utils/geo.utils.js';
+import { encodeGeohash, estimateEtaMinutes, haversineDistanceKm, isValidCoordinates } from '../utils/geo.utils.js';
 
 export const PRICING_CONFIG = Object.freeze({
   baseFare: Number(process.env.FARE_BASE) || 20,
@@ -65,9 +65,10 @@ export function clampSurgeMultiplier(surge, maxSurge = PRICING_CONFIG.maxSurgeMu
 }
 
 /**
- * Computes demand/supply surge on the backend (capped at PRICING_CONFIG.maxSurgeMultiplier).
+ * Computes demand/supply surge on the backend using precision-6 geohash cells
+ * over the last 5 minutes (capped at AdminSettings.surgeCap).
  */
-export async function computeBackendSurgeMultiplier() {
+export async function computeBackendSurgeMultiplier(pickup = null, maxSurgeCap = PRICING_CONFIG.maxSurgeMultiplier) {
   if (!isDbConnected()) {
     return PRICING_CONFIG.defaultSurgeMultiplier;
   }
@@ -78,23 +79,42 @@ export async function computeBackendSurgeMultiplier() {
       return PRICING_CONFIG.defaultSurgeMultiplier;
     }
 
-    const [searchingRides, availableCaptains] = await Promise.all([
-      Ride.countDocuments({ status: 'SEARCHING' }),
-      CaptainModel.countDocuments({
+    const fiveMinAgo = new Date(Date.now() - 5 * 60 * 1000);
+    const [recentSearchingRides, onlineCaptains] = await Promise.all([
+      Ride.find({ status: 'SEARCHING', createdAt: { $gte: fiveMinAgo } })
+        .select('pickup')
+        .lean(),
+      CaptainModel.find({
         approvalStatus: 'APPROVED',
+        isBlocked: { $ne: true },
         isOnline: true,
         isAvailable: true,
         activeRideId: null,
-      }),
+      })
+        .select('location')
+        .lean(),
     ]);
 
-    if (searchingRides <= 0) return 1.0;
-    if (availableCaptains <= 0) return PRICING_CONFIG.maxSurgeMultiplier;
+    const targetCell = pickup && isValidCoordinates(pickup.lat, pickup.lng)
+      ? encodeGeohash(pickup.lat, pickup.lng, 6)
+      : null;
 
-    const demandRatio = searchingRides / availableCaptains;
-    if (demandRatio <= 1) return 1.0;
-    const rawSurge = 1 + (demandRatio - 1) * 0.25;
-    return clampSurgeMultiplier(rawSurge);
+    let openRequests = recentSearchingRides.length;
+    let freeCaptains = onlineCaptains.length;
+
+    if (targetCell) {
+      openRequests = recentSearchingRides.filter(
+        (r) => r.pickup && encodeGeohash(r.pickup.lat, r.pickup.lng, 6) === targetCell
+      ).length;
+      freeCaptains = onlineCaptains.filter((c) => {
+        const coords = c.location?.coordinates;
+        if (!Array.isArray(coords) || coords.length < 2) return false;
+        return encodeGeohash(coords[1], coords[0], 6) === targetCell;
+      }).length;
+    }
+
+    const rawSurge = 1 + 0.25 * (openRequests / Math.max(freeCaptains, 1) - 1);
+    return clampSurgeMultiplier(rawSurge, maxSurgeCap);
   } catch {
     return PRICING_CONFIG.defaultSurgeMultiplier;
   }
@@ -184,7 +204,7 @@ export async function calculateFareMetrics({
   const surgeMultiplier =
     surgeOverride !== null && surgeOverride !== undefined
       ? clampSurgeMultiplier(surgeOverride, pricingConfig.maxSurgeMultiplier)
-      : await computeBackendSurgeMultiplier();
+      : await computeBackendSurgeMultiplier(pickup, pricingConfig.maxSurgeMultiplier);
 
   const fareData = computeFareFromDistanceAndTime({
     distanceKm,

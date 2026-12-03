@@ -2,7 +2,7 @@ import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { useLocation, useNavigate, useParams } from 'react-router-dom';
 import RouteMap from '../components/RouteMap.jsx';
 import { cancelRide, getRideById } from '../services/rideService.js';
-import { createSocketClient, getAuthToken } from '../../../services/api.js';
+import api, { createSocketClient, getAuthToken } from '../../../services/api.js';
 import { fetchRoute } from '../../../map/Routing.js';
 import { isValidPoint, normalizePoint } from '../../../map/MapUtils.js';
 
@@ -67,6 +67,30 @@ export default function ActiveRide() {
   const [cancelSuccess, setCancelSuccess] = useState('');
   const [socketStatus, setSocketStatus] = useState('connecting');
   const [liveCaptainLocation, setLiveCaptainLocation] = useState(null);
+  const [shareUrl, setShareUrl] = useState('');
+  const [sosNotice, setSosNotice] = useState('');
+
+  async function handleShareTrip() {
+    try {
+      const res = await api.post(`/rides/${encodeURIComponent(rideId)}/share`);
+      const path = res?.data?.trackPath;
+      if (path) setShareUrl(`${window.location.origin}${path}`);
+    } catch (err) {
+      setCancelError(err.message || 'Unable to generate share link');
+    }
+  }
+
+  async function handleTriggerSos() {
+    try {
+      const res = await api.post(`/rides/${encodeURIComponent(rideId)}/sos`, {
+        lat: liveCaptainLocation?.latitude ?? ride?.pickup?.lat ?? null,
+        lng: liveCaptainLocation?.longitude ?? ride?.pickup?.lng ?? null,
+      });
+      setSosNotice(res?.data?.notice || 'SOS incident logged for safety review.');
+    } catch (err) {
+      setCancelError(err.message || 'Unable to log SOS incident');
+    }
+  }
 
   const loadRide = useCallback(async () => {
     if (!rideId) {
@@ -536,6 +560,38 @@ export default function ActiveRide() {
                 className="px-3.5 py-2.5 rounded-xl bg-[#DC2626]/10 border border-[#DC2626]/30 text-xs font-medium text-[#DC2626]"
               >
                 {cancelError}
+              </div>
+            )}
+
+            {/* Share Trip & SOS during active ride */}
+            {['SEARCHING', 'ASSIGNED', 'ARRIVING', 'IN_PROGRESS'].includes(status) && (
+              <div className="space-y-2">
+                <div className="flex flex-wrap gap-2">
+                  <button
+                    type="button"
+                    onClick={handleShareTrip}
+                    className="flex-1 min-h-[42px] rounded-xl border border-neutral-300 px-3 text-xs font-semibold text-[#111111] hover:bg-neutral-50"
+                  >
+                    Share Trip
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleTriggerSos}
+                    className="min-h-[42px] rounded-xl bg-red-600 px-4 text-xs font-bold text-white hover:bg-red-700"
+                  >
+                    SOS
+                  </button>
+                </div>
+                {shareUrl && (
+                  <p className="rounded-lg bg-blue-50 p-2 text-xs text-blue-800 break-all">
+                    Shareable Read-Only Link: <a href={shareUrl} className="underline">{shareUrl}</a>
+                  </p>
+                )}
+                {sosNotice && (
+                  <p className="rounded-lg bg-red-50 p-2 text-xs font-medium text-red-700">
+                    {sosNotice}
+                  </p>
+                )}
               </div>
             )}
 

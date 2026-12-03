@@ -5,6 +5,9 @@ import {
   getSettings,
   getStats,
   listCaptains,
+  listDisputes,
+  listSosIncidents,
+  refundDispute,
   setCaptainBlocked,
   updateCaptainApproval,
   updateSettings,
@@ -21,5 +24,8 @@ router.patch('/settings', asyncHandler(updateSettings));
 router.get('/captains', asyncHandler(listCaptains));
 router.patch('/captains/:id/approval', asyncHandler(updateCaptainApproval));
 router.patch('/captains/:id/block', asyncHandler(setCaptainBlocked));
+router.get('/sos', asyncHandler(listSosIncidents));
+router.get('/disputes', asyncHandler(listDisputes));
+router.post('/disputes/:rideId/refund', asyncHandler(refundDispute));
 
 export default router;
