@@ -1,6 +1,11 @@
 import React, { useState } from 'react';
 import { Link, Navigate, Route, Routes, useNavigate } from 'react-router-dom';
 import { authApi, clearAuthSession, getStoredUser, setAuthSession } from './services/api.js';
+import CaptainOnboardingPage from './apps/captain/pages/CaptainOnboardingPage.jsx';
+import CaptainHomePage from './apps/captain/pages/CaptainHomePage.jsx';
+import CaptainActiveRidePage from './apps/captain/pages/CaptainActiveRidePage.jsx';
+import CaptainEarningsPage from './apps/captain/pages/CaptainEarningsPage.jsx';
+import AdminDashboardPage from './apps/admin/pages/AdminDashboardPage.jsx';
 
 function LoginPage({ onAuth }) {
   const navigate = useNavigate();
@@ -86,6 +91,7 @@ export default function App() {
           <strong>Rapido-Lite</strong>
           <Link to="/rider">Rider</Link>
           <Link to="/captain">Captain</Link>
+          <Link to="/captain/onboard">Apply as captain</Link>
           <Link to="/admin">Admin</Link>
         </nav>
         <div>
@@ -102,6 +108,7 @@ export default function App() {
 
       <Routes>
         <Route path="/login" element={<LoginPage onAuth={setUser} />} />
+        <Route path="/captain/onboard" element={<CaptainOnboardingPage onAuth={setUser} user={user} />} />
         <Route
           path="/rider"
           element={
@@ -118,11 +125,23 @@ export default function App() {
           path="/captain"
           element={
             <ProtectedRoute user={user} allowedRoles={['CAPTAIN', 'ADMIN']}>
-              <ModulePlaceholder
-                title="Captain Application"
-                owner="Person 4"
-                description="Waiting for Person 4's Captain UI. Dispatch offers and socket events are active."
-              />
+              <CaptainHomePage />
+            </ProtectedRoute>
+          }
+        />
+        <Route
+          path="/captain/ride/:id"
+          element={
+            <ProtectedRoute user={user} allowedRoles={['CAPTAIN', 'ADMIN']}>
+              <CaptainActiveRidePage />
+            </ProtectedRoute>
+          }
+        />
+        <Route
+          path="/captain/earnings"
+          element={
+            <ProtectedRoute user={user} allowedRoles={['CAPTAIN', 'ADMIN']}>
+              <CaptainEarningsPage />
             </ProtectedRoute>
           }
         />
@@ -130,11 +149,7 @@ export default function App() {
           path="/admin"
           element={
             <ProtectedRoute user={user} allowedRoles={['ADMIN']}>
-              <ModulePlaceholder
-                title="Admin Dashboard"
-                owner="Person 4"
-                description="Waiting for Person 4's Admin Dashboard. Live admin:live socket feed is active."
-              />
+              <AdminDashboardPage />
             </ProtectedRoute>
           }
         />
