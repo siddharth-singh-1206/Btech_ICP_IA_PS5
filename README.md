@@ -1,44 +1,43 @@
 # Rapido-Lite
 
-Rapido-Lite is a MERN bike-taxi prototype. It combines a React/Vite client, an Express and MongoDB API, real-time Socket.IO dispatch, and a captain-location simulator.
+Rapido-Lite is a full-stack MERN bike-taxi prototype. It combines a React/Vite client, an Express and MongoDB API, real-time Socket.IO dispatch, and a simulator for 20 captains.
 
 ## Features
 
-- JWT-based registration and login with Rider, Captain, and Admin roles.
-- Sequential ride dispatch with nearby-captain offers and server-enforced offer expiry.
-- Fare estimation, ride OTP verification, ride completion, payment/wallet operations, and ratings.
-- Captain onboarding, approval and availability APIs, an offer experience, and an active-ride screen.
-- Admin captain management and pricing-settings APIs.
-- Leaflet/OpenStreetMap map components, OSRM route lookup with a clearly labelled approximate fallback, and simulated captain locations.
-
-Some screens and integrations are still incomplete; see [Current limitations](#current-limitations).
+- JWT registration and login with Rider, Captain, and Admin roles.
+- Geospatial captain matching with sequential offers, expiry enforcement, stale-location detection, and atomic offer acceptance.
+- Fare estimation, geohash-based surge pricing, fare locking, OTP verification, ride completion, payments, wallet/ledger, and ratings.
+- Rider pickup/drop selection, route estimates, active-ride tracking, trip sharing, SOS, history, and wallet screens.
+- Captain onboarding, approval/availability APIs, live offer experience, and active-ride screens.
+- Admin live operations, ride/captain statistics, captain approval and blocking, pricing settings, SOS/dispute APIs, and refunds.
+- Leaflet/OpenStreetMap maps with OSRM routing and an approximate fallback.
 
 ## Technology
 
-- Client: React 18, Vite, React Router, Leaflet, Axios, Socket.IO client
+- Client: React 18, Vite, React Router, Tailwind CSS, Leaflet, Axios, Socket.IO client
 - Server: Node.js ES modules, Express, Mongoose, MongoDB, Socket.IO
-- Simulator: Node.js, Socket.IO client
+- Simulator: Node.js and Socket.IO client
 
 ## Repository layout
 
 ```text
 client/       React application and map components
-server/       Express API, MongoDB models, dispatch and ride services
+server/       Express API, MongoDB models, dispatch, ride, fare, and wallet services
 simulator/    Simulated captain accounts and location/offer events
-SPEC.md       Shared system contracts and module ownership
-.env.example  Example server and client environment values
+SPEC.md       Shared system specification and API/socket contracts
+.env.example  Example environment configuration
 ```
 
 There is no root `package.json`; install dependencies from each package directory.
 
 ## Requirements
 
-- Node.js 18 or newer and npm
+- Node.js 20 or newer and npm 10 or newer
 - MongoDB, running locally or available through a connection URI
 
 ## Local setup
 
-### 1. Configure the server
+### Configure the server
 
 From the repository root in PowerShell:
 
@@ -46,15 +45,17 @@ From the repository root in PowerShell:
 Copy-Item .\.env.example .\.env
 ```
 
-Review `.env` before running the app. In particular, set a private `JWT_SECRET` for any shared or deployed environment. The server loads configuration from the repository-root `.env` or `server\.env`.
+Review `.env` before running the app. Set a private `JWT_SECRET` for any shared or deployed environment. The server loads configuration from the repository-root `.env` or `server\.env`.
 
-The default local values in `.env.example` use:
+The default values use:
 
 - API: `http://localhost:5000`
 - MongoDB: `mongodb://127.0.0.1:27017/rapido-lite`
 - Client: `http://localhost:5173`
+- Dispatch offer expiry: 15 seconds
+- Maximum dispatch duration: 3 minutes
 
-### 2. Install dependencies and seed demo accounts
+### Install dependencies and seed demo accounts
 
 In a PowerShell terminal:
 
@@ -64,7 +65,7 @@ npm install
 npm run seed
 ```
 
-Seeding connects to MongoDB and creates or updates demo Rider, Admin, and Captain accounts. Seeded Captain profiles are approved and online. **Use only a local or disposable development database when seeding.**
+The seed command creates or updates one Admin, one Rider, and 20 approved, online Captain accounts. Use only a local or disposable development database when seeding.
 
 Install client dependencies in another terminal:
 
@@ -80,16 +81,16 @@ Set-Location .\simulator
 npm install
 ```
 
-### 3. Start the server and client
+### Start the server and client
 
-Start the API in a terminal:
+Start the API in one terminal:
 
 ```powershell
 Set-Location .\server
 npm run dev
 ```
 
-Start the client in another terminal. Vite reads its `VITE_` variables from the process environment; set them in this terminal if the API is not at the defaults:
+Start the client in another terminal:
 
 ```powershell
 Set-Location .\client
@@ -100,16 +101,16 @@ npm run dev
 
 Open `http://localhost:5173`. Check the server at `http://localhost:5000/api/health`.
 
-### 4. Optional: run the captain simulator
+### Optional: run the captain simulator
 
-After the server and MongoDB are running and dependencies are installed:
+After the server and MongoDB are running and simulator dependencies are installed:
 
 ```powershell
 Set-Location .\simulator
 node .\captains.js
 ```
 
-The simulator connects to `http://localhost:5000` by default, emits captain locations, and responds to offers using the configured acceptance probability. It tries the seeded Captain accounts first. Optional simulator settings include `SIM_SERVER_URL`, `SIM_EMIT_INTERVAL_MS`, and `SIM_ACCEPT_PROBABILITY`; set them in the shell or in `simulator\.env`.
+The simulator connects to `http://localhost:5000` by default, emits locations, and responds to offers using the configured acceptance probability. Optional settings include `SIM_SERVER_URL`, `SIM_EMIT_INTERVAL_MS`, and `SIM_ACCEPT_PROBABILITY`; set them in the shell or `simulator\.env`.
 
 ## Demo accounts
 
@@ -119,19 +120,20 @@ The seed script sets these local-development credentials:
 | --- | --- | --- |
 | Admin | `admin@rapido.local` | `Admin@123` |
 | Rider | `rider@rapido.local` | `Rider@123` |
-| Captain | `captain1@rapido.local` | `Captain@123` |
+| Captains | `captain1@rapido.local` through `captain20@rapido.local` | `Captain@123` |
 
 These are public demo credentials, not production credentials. Do not reuse them outside a disposable local environment.
 
 ## Application routes
 
 - `/login` — shared sign-in screen
+- `/rider` — Rider home and booking flow
+- `/ride/estimate` and `/ride/:id` — fare estimate and active ride
+- `/history` and `/wallet` — Rider history and wallet
+- `/track/:token` — public shared-trip tracking
 - `/captain/onboard` — Captain application
-- `/captain` — Captain home and offer experience
-- `/captain/ride/:id` — active ride
-- `/captain/earnings` — earnings screen
+- `/captain`, `/captain/ride/:id`, `/captain/earnings` — Captain dashboard, active ride, and earnings
 - `/admin` — Admin dashboard
-- `/rider` — currently a placeholder route; Rider page components exist but are not yet wired into the app shell
 
 ## API overview
 
@@ -141,23 +143,23 @@ API routes are mounted under `/api` (not `/api/v1`). Successful responses use `{
 | --- | --- |
 | Health and authentication | `GET /api/health`; `POST /api/auth/register`; `POST /api/auth/login`; `GET /api/auth/me` |
 | Dispatch | `POST /api/dispatch/rides/:rideId/start`; `GET /api/dispatch/rides/:rideId/status`; `POST /api/dispatch/offers/:offerId/accept`; `POST /api/dispatch/offers/:offerId/decline` |
-| Rides | `POST /api/rides/estimate`; `POST /api/rides`; `GET /api/rides/:rideId`; `GET /api/rides/history`; `POST /api/rides/:rideId/arrive`; `POST /api/rides/:rideId/verify-otp`; `POST /api/rides/:rideId/start`; `POST /api/rides/:rideId/complete` |
+| Rides | `POST /api/rides/estimate`; `POST /api/rides`; `GET /api/rides/:rideId`; `GET /api/rides/history`; `GET /api/rides/track/:token`; `POST /api/rides/:rideId/arrive`; `POST /api/rides/:rideId/verify-otp`; `POST /api/rides/:rideId/start`; `POST /api/rides/:rideId/complete`; `POST /api/rides/:rideId/cancel`; `POST /api/rides/:rideId/pay`; `POST /api/rides/:rideId/rating`; `POST /api/rides/:rideId/share`; `POST /api/rides/:rideId/sos`; `POST /api/rides/:rideId/dispute` |
 | Captain | `POST /api/captains/onboard`; `GET /api/captains/me`; `PATCH /api/captains/availability` |
-| Admin | `GET /api/admin/live`; `GET /api/admin/stats`; `GET /api/admin/captains`; `PATCH /api/admin/captains/:id/approval`; `PATCH /api/admin/captains/:id/block`; `GET/PATCH /api/admin/settings` |
+| Admin | `GET /api/admin/live`; `GET /api/admin/stats`; `GET /api/admin/captains`; `PATCH /api/admin/captains/:id/approval`; `PATCH /api/admin/captains/:id/block`; `GET/PATCH /api/admin/settings`; `GET /api/admin/sos`; `GET /api/admin/disputes`; `POST /api/admin/disputes/:rideId/refund` |
 | Wallet | `GET /api/wallet`; `GET /api/wallet/transactions`; `GET /api/wallet/earnings` |
 
-Protected routes require a Bearer JWT. Captain availability is currently updated through `PATCH /api/captains/availability` with `{ "isOnline": true|false }`.
+Protected routes require a Bearer JWT. Captain availability is updated through `PATCH /api/captains/availability` with `{ "isOnline": true|false }`.
 
 ## Realtime events
 
 Clients authenticate their Socket.IO connection with the JWT in `auth.token`.
 
-- Captain client to server: `captain:location`, `offer:accept`, `offer:decline`
+- Captain to server: `captain:location`, `offer:accept`, `offer:decline`
 - Server to Captain: `offer:new`, `ride:update`
 - Server to Rider: `ride:update`
 - Server to Admin: `admin:live`
 
-The dispatch server enforces offer expiry; the Captain countdown is only a UI indicator.
+The server enforces offer expiry; the Captain countdown is only a UI indicator.
 
 ## Validation and tests
 
@@ -186,7 +188,5 @@ Remove-Item Env:\TEST_MONGODB_URI
 
 ## Current limitations
 
-- The `/rider` route still renders a placeholder even though Rider UI components are present.
-- Captain active-ride arrival is still disabled in the UI, and the earnings page is still marked unavailable. The corresponding ride-arrival and wallet-earnings APIs exist, but the Captain UI has not yet been connected to them.
-- Admin live data currently reports ride details and ride-based KPI metrics as unavailable.
-- Admin pricing settings are stored by the Admin API, but the fare calculation service currently reads its pricing values from environment variables; saved Admin settings do not yet change calculated fares.
+- Captain active-ride arrival remains disabled in the UI, and the Captain earnings screen remains unavailable. The corresponding ride-arrival and wallet-earnings APIs exist, but these screens have not yet been connected to them.
+- Admin SOS, dispute, and refund APIs exist; a dedicated dashboard workflow for these operations is not currently wired into the Admin screen.

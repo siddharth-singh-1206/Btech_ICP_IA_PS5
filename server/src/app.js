@@ -31,17 +31,20 @@ app.get('/api/health', (req, res) => {
   );
 });
 
-// Person 1 owned routes
-app.use('/api/auth', createAuthRouter());
+// Person 1 owned routes (mounted at /api and /api/v1)
+const authRouter = createAuthRouter();
+app.use('/api/auth', authRouter);
+app.use('/api/v1/auth', authRouter);
 app.use('/api/dispatch', dispatchRoutes);
+app.use('/api/v1/dispatch', dispatchRoutes);
 
 // Integration mount points for Person 2 & Person 4 (mounted dynamically when present)
 export async function mountTeammateRoutes() {
   const optionalMounts = [
-    { prefix: '/api/rides', file: './routes/ride.routes.js' },
-    { prefix: '/api/wallet', file: './routes/wallet.routes.js' },
-    { prefix: '/api/captains', file: './routes/captain.routes.js' },
-    { prefix: '/api/admin', file: './routes/admin.routes.js' },
+    { prefix: '/api/rides', v1Prefix: '/api/v1/rides', file: './routes/ride.routes.js' },
+    { prefix: '/api/wallet', v1Prefix: '/api/v1/wallet', file: './routes/wallet.routes.js' },
+    { prefix: '/api/captains', v1Prefix: '/api/v1/captains', file: './routes/captain.routes.js' },
+    { prefix: '/api/admin', v1Prefix: '/api/v1/admin', file: './routes/admin.routes.js' },
   ];
 
   for (const mount of optionalMounts) {
@@ -49,7 +52,8 @@ export async function mountTeammateRoutes() {
       const mod = await import(mount.file);
       if (mod?.default) {
         app.use(mount.prefix, mod.default);
-        console.log(`[App] Mounted ${mount.prefix} from ${mount.file}`);
+        app.use(mount.v1Prefix, mod.default);
+        console.log(`[App] Mounted ${mount.prefix} and ${mount.v1Prefix} from ${mount.file}`);
       }
     } catch {
       // Teammate route file not yet created — skip cleanly

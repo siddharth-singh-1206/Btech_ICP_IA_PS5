@@ -216,6 +216,40 @@ const rideSchema = new mongoose.Schema(
       type: Boolean,
       default: false,
     },
+    shareToken: {
+      type: String,
+      unique: true,
+      sparse: true,
+      default: null,
+    },
+    shareTokenExpiresAt: {
+      type: Date,
+      default: null,
+    },
+    sosIncidents: [
+      {
+        reportedBy: { type: mongoose.Schema.Types.ObjectId, ref: 'User' },
+        role: { type: String, enum: ['RIDER', 'CAPTAIN'] },
+        lat: { type: Number },
+        lng: { type: Number },
+        note: { type: String, trim: true, maxlength: 300, default: 'Emergency SOS triggered' },
+        createdAt: { type: Date, default: Date.now },
+      },
+    ],
+    dispute: {
+      status: {
+        type: String,
+        enum: ['NONE', 'OPEN', 'RESOLVED_REFUNDED', 'RESOLVED_REJECTED'],
+        default: 'NONE',
+      },
+      reason: { type: String, trim: true, maxlength: 500, default: null },
+      reportedBy: { type: mongoose.Schema.Types.ObjectId, ref: 'User', default: null },
+      reportedAt: { type: Date, default: null },
+      resolvedAt: { type: Date, default: null },
+      resolvedBy: { type: mongoose.Schema.Types.ObjectId, ref: 'User', default: null },
+      refundAmount: { type: Number, default: 0 },
+      refundTransactionId: { type: mongoose.Schema.Types.ObjectId, ref: 'Transaction', default: null },
+    },
   },
   {
     timestamps: true,

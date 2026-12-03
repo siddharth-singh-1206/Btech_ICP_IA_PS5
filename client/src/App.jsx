@@ -6,6 +6,12 @@ import CaptainHomePage from './apps/captain/pages/CaptainHomePage.jsx';
 import CaptainActiveRidePage from './apps/captain/pages/CaptainActiveRidePage.jsx';
 import CaptainEarningsPage from './apps/captain/pages/CaptainEarningsPage.jsx';
 import AdminDashboardPage from './apps/admin/pages/AdminDashboardPage.jsx';
+import RiderHome from './apps/rider/pages/RiderHome.jsx';
+import FareEstimate from './apps/rider/pages/FareEstimate.jsx';
+import ActiveRide from './apps/rider/pages/ActiveRide.jsx';
+import RiderHistory from './apps/rider/pages/RiderHistory.jsx';
+import RiderWallet from './apps/rider/pages/RiderWallet.jsx';
+import TrackTrip from './apps/rider/pages/TrackTrip.jsx';
 
 function LoginPage({ onAuth }) {
   const navigate = useNavigate();
@@ -86,10 +92,12 @@ export default function App() {
 
   return (
     <div>
-      <header style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', padding: '12px 24px', borderBottom: '1px solid #e5e7eb', fontFamily: 'system-ui, sans-serif' }}>
-        <nav style={{ display: 'flex', gap: 16 }}>
+      <header className="flex flex-wrap items-center justify-between gap-3 border-b border-gray-200 px-4 py-3 font-sans">
+        <nav className="flex flex-wrap items-center gap-4 text-sm">
           <strong>Rapido-Lite</strong>
           <Link to="/rider">Rider</Link>
+          <Link to="/history">History</Link>
+          <Link to="/wallet">Wallet</Link>
           <Link to="/captain">Captain</Link>
           <Link to="/captain/onboard">Apply as captain</Link>
           <Link to="/admin">Admin</Link>
@@ -110,17 +118,54 @@ export default function App() {
         <Route path="/login" element={<LoginPage onAuth={setUser} />} />
         <Route path="/captain/onboard" element={<CaptainOnboardingPage onAuth={setUser} user={user} />} />
         <Route
-          path="/rider"
+          path="/"
           element={
             <ProtectedRoute user={user} allowedRoles={['RIDER', 'ADMIN']}>
-              <ModulePlaceholder
-                title="Rider Application"
-                owner="Person 3"
-                description="Waiting for Person 3's Rider & Map components. Shared API client and Socket.io contracts are ready."
-              />
+              <RiderHome />
             </ProtectedRoute>
           }
         />
+        <Route
+          path="/rider"
+          element={
+            <ProtectedRoute user={user} allowedRoles={['RIDER', 'ADMIN']}>
+              <RiderHome />
+            </ProtectedRoute>
+          }
+        />
+        <Route
+          path="/ride/estimate"
+          element={
+            <ProtectedRoute user={user} allowedRoles={['RIDER', 'ADMIN']}>
+              <FareEstimate />
+            </ProtectedRoute>
+          }
+        />
+        <Route
+          path="/ride/:id"
+          element={
+            <ProtectedRoute user={user} allowedRoles={['RIDER', 'ADMIN']}>
+              <ActiveRide />
+            </ProtectedRoute>
+          }
+        />
+        <Route
+          path="/history"
+          element={
+            <ProtectedRoute user={user} allowedRoles={['RIDER', 'ADMIN']}>
+              <RiderHistory />
+            </ProtectedRoute>
+          }
+        />
+        <Route
+          path="/wallet"
+          element={
+            <ProtectedRoute user={user} allowedRoles={['RIDER', 'ADMIN']}>
+              <RiderWallet />
+            </ProtectedRoute>
+          }
+        />
+        <Route path="/track/:token" element={<TrackTrip />} />
         <Route
           path="/captain"
           element={

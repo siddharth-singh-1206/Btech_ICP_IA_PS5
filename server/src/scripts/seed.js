@@ -8,13 +8,30 @@ import User from '../models/User.js';
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
-const SEED_CAPTAINS = [
-  { name: 'Captain Arjun', email: 'captain1@rapido.local', phone: '9000000001', vehicleNumber: 'KA-01-AA-1001', vehicleModel: 'Honda Activa 6G', lat: 12.9756, lng: 77.6066 },
-  { name: 'Captain Vikram', email: 'captain2@rapido.local', phone: '9000000002', vehicleNumber: 'KA-01-AA-1002', vehicleModel: 'TVS Jupiter', lat: 12.9784, lng: 77.6408 },
-  { name: 'Captain Sneha', email: 'captain3@rapido.local', phone: '9000000003', vehicleNumber: 'KA-01-AA-1003', vehicleModel: 'Suzuki Access 125', lat: 12.9352, lng: 77.6245 },
-  { name: 'Captain Rohan', email: 'captain4@rapido.local', phone: '9000000004', vehicleNumber: 'KA-01-AA-1004', vehicleModel: 'Bajaj Pulsar 150', lat: 12.9698, lng: 77.5848 },
-  { name: 'Captain Priya', email: 'captain5@rapido.local', phone: '9000000005', vehicleNumber: 'KA-01-AA-1005', vehicleModel: 'Ola S1 Pro', lat: 12.9901, lng: 77.5956 },
+const BASE_SEED_CAPTAINS = [
+  { name: 'Captain Arjun', email: 'captain1@rapido.local', phone: '9000000001', vehicleNumber: 'KA-01-AA-1001', vehicleModel: 'Honda Activa 6G', vehicleColour: 'Yellow', lat: 12.9756, lng: 77.6066 },
+  { name: 'Captain Vikram', email: 'captain2@rapido.local', phone: '9000000002', vehicleNumber: 'KA-01-AA-1002', vehicleModel: 'TVS Jupiter', vehicleColour: 'Black', lat: 12.9784, lng: 77.6408 },
+  { name: 'Captain Sneha', email: 'captain3@rapido.local', phone: '9000000003', vehicleNumber: 'KA-01-AA-1003', vehicleModel: 'Suzuki Access 125', vehicleColour: 'White', lat: 12.9352, lng: 77.6245 },
+  { name: 'Captain Rohan', email: 'captain4@rapido.local', phone: '9000000004', vehicleNumber: 'KA-01-AA-1004', vehicleModel: 'Bajaj Pulsar 150', vehicleColour: 'Blue', lat: 12.9698, lng: 77.5848 },
+  { name: 'Captain Priya', email: 'captain5@rapido.local', phone: '9000000005', vehicleNumber: 'KA-01-AA-1005', vehicleModel: 'Ola S1 Pro', vehicleColour: 'Silver', lat: 12.9901, lng: 77.5956 },
 ];
+
+const SEED_CAPTAINS = Array.from({ length: 20 }, (_, idx) => {
+  const num = idx + 1;
+  if (idx < BASE_SEED_CAPTAINS.length) return BASE_SEED_CAPTAINS[idx];
+  const angle = (idx / 20) * Math.PI * 2;
+  const radiusDeg = 0.012 + (idx % 4) * 0.006;
+  return {
+    name: `Captain Demo ${num}`,
+    email: `captain${num}@rapido.local`,
+    phone: `90000000${String(num).padStart(2, '0')}`,
+    vehicleNumber: `KA-01-AA-${1000 + num}`,
+    vehicleModel: num % 2 === 0 ? 'Honda Activa 6G' : 'TVS Ntorq 125',
+    vehicleColour: 'Yellow',
+    lat: Number((12.9716 + Math.sin(angle) * radiusDeg).toFixed(4)),
+    lng: Number((77.5946 + Math.cos(angle) * radiusDeg).toFixed(4)),
+  };
+});
 
 async function upsertUser({ name, email, phone, password, role }) {
   const passwordHash = await User.hashPassword(password);
@@ -73,6 +90,12 @@ async function runSeed() {
             activeRideId: null,
             vehicleNumber: meta.vehicleNumber,
             vehicleModel: meta.vehicleModel,
+            vehicleColour: meta.vehicleColour || 'Yellow',
+            drivingLicence: {
+              fileName: `licence-${meta.vehicleNumber}.png`,
+              contentType: 'image/png',
+              dataUrl: 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=',
+            },
             location: { type: 'Point', coordinates: [meta.lng, meta.lat] },
             lastLocationAt: new Date(),
           },

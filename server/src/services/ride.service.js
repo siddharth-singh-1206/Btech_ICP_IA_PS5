@@ -463,13 +463,21 @@ export async function cancelRide({ rideId, actorUser, reason = '' }) {
   }
 
   const now = new Date();
-  const cancelledRide = await runWithOptionalTransaction(async (session) => {
-    const opts = session ? { new: true, session } : { new: true };
+  const isCaptainCancellation = actorUser.role === 'CAPTAIN';
 
-    const updated = await Ride.findOneAndUpdate(
-      { _id: rideId, status: { $in: ['SEARCHING', 'ASSIGNED', 'ARRIVING'] } },
-      {
-        $set: {
+  const updatedRide = await runWithOptionalTransaction(async (session) => {
+    const opts = session ? { new: true, session } : { new: true };
+    const prevCaptainId = ride.captainId;
+
+    const updateSet = isCaptainCancellation
+      ? {
+          status: 'SEARCHING',
+          captainId: null,
+          assignedAt: null,
+          arrivedAt: null,
+          cancellationReason: String(reason || '').trim() || 'Captain cancelled',
+        }
+      : {
           status: 'CANCELLED',
           cancelledAt: now,
           cancelledBy: actorUser._id,
@@ -477,8 +485,11 @@ export async function cancelRide({ rideId, actorUser, reason = '' }) {
           cancellationReason: String(reason || '').trim() || null,
           otp: null,
           otpHash: null,
-        },
-      },
+        };
+
+    const updated = await Ride.findOneAndUpdate(
+      { _id: rideId, status: { $in: ['SEARCHING', 'ASSIGNED', 'ARRIVING'] } },
+      { $set: updateSet },
       opts
     );
 
@@ -486,28 +497,38 @@ export async function cancelRide({ rideId, actorUser, reason = '' }) {
       throw new AppError(409, 'INVALID_STATE_TRANSITION', 'Ride can no longer be cancelled');
     }
 
-    await Offer.updateMany(
-      { rideId: updated._id, status: 'PENDING' },
-      { $set: { status: 'CANCELLED', respondedAt: now } },
-      session ? { session } : {}
-    );
+    if (!isCaptainCancellation) {
+      await Offer.updateMany(
+        { rideId: updated._id, status: 'PENDING' },
+        { $set: { status: 'CANCELLED', respondedAt: now } },
+        session ? { session } : {}
+      );
+    }
 
-    if (updated.captainId) {
-      await releaseCaptainFromRide(updated.captainId, updated._id, session);
+    if (prevCaptainId) {
+      await releaseCaptainFromRide(prevCaptainId, updated._id, session);
     }
 
     return updated;
   });
 
-  emitRideUpdate(cancelledRide, { otp: null });
-  emitAdminEvent('RIDE_CANCELLED', {
-    rideId: String(cancelledRide._id),
+  emitRideUpdate(updatedRide, { otp: null });
+  emitAdminEvent(isCaptainCancellation ? 'RIDE_REDISPATCHED' : 'RIDE_CANCELLED', {
+    rideId: String(updatedRide._id),
     cancelledByRole: actorUser.role,
-    reason: cancelledRide.cancellationReason,
-    cancelledAt: now.toISOString(),
+    reason: updatedRide.cancellationReason,
+    timestamp: now.toISOString(),
   });
 
-  return cancelledRide;
+  if (isCaptainCancellation) {
+    try {
+      await startDispatch(updatedRide._id);
+    } catch {
+      // Dispatch errors (e.g. no captains) are handled inside startDispatch
+    }
+  }
+
+  return updatedRide;
 }
 
 export async function getRideHistory({
