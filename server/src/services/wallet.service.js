@@ -1,7 +1,9 @@
 import mongoose from 'mongoose';
 import Wallet from '../models/Wallet.js';
 import Transaction from '../models/Transaction.js';
+import { env } from '../config/env.js';
 import { isDbConnected, supportsTransactions } from '../config/db.js';
+import { newLocalId, readLocalDb, writeLocalDb } from '../config/localDb.js';
 import { AppError } from '../middlewares/error.middleware.js';
 
 function roundCurrency(value) {
@@ -26,7 +28,29 @@ export async function runWithOptionalTransaction(work) {
 
 export async function ensureWallet(userId, role = 'RIDER', session = null) {
   if (!isDbConnected()) {
-    throw new AppError(503, 'DB_UNAVAILABLE', 'Database connection is required for wallet operations');
+    if (env.nodeEnv === 'production') {
+      throw new AppError(503, 'DB_UNAVAILABLE', 'Database connection is required for wallet operations');
+    }
+    const db = readLocalDb();
+    let wallet = db.wallets.find((w) => String(w.userId) === String(userId));
+    if (!wallet) {
+      const now = new Date().toISOString();
+      wallet = {
+        _id: newLocalId(),
+        userId: String(userId),
+        role,
+        balance: 0,
+        totalCredited: 0,
+        totalDebited: 0,
+        totalEarnings: 0,
+        currency: 'INR',
+        createdAt: now,
+        updatedAt: now,
+      };
+      db.wallets.push(wallet);
+      writeLocalDb(db);
+    }
+    return wallet;
   }
 
   const opts = {
@@ -63,7 +87,66 @@ export async function creditWallet({
   session = null,
 }) {
   if (!isDbConnected()) {
-    throw new AppError(503, 'DB_UNAVAILABLE', 'Database connection is required for wallet credit');
+    if (env.nodeEnv === 'production') {
+      throw new AppError(503, 'DB_UNAVAILABLE', 'Database connection is required for wallet credit');
+    }
+    const creditAmount = roundCurrency(amount);
+    if (!Number.isFinite(creditAmount) || creditAmount <= 0) {
+      throw new AppError(400, 'VALIDATION_ERROR', 'Credit amount must be a positive number');
+    }
+    const db = readLocalDb();
+    if (idempotencyKey && db.transactions.some((t) => t.idempotencyKey === idempotencyKey)) {
+      throw new AppError(409, 'DUPLICATE_TRANSACTION', 'Duplicate wallet credit operation rejected');
+    }
+    let wallet = db.wallets.find((w) => String(w.userId) === String(userId));
+    const now = new Date().toISOString();
+    if (!wallet) {
+      wallet = {
+        _id: newLocalId(),
+        userId: String(userId),
+        role,
+        balance: 0,
+        totalCredited: 0,
+        totalDebited: 0,
+        totalEarnings: 0,
+        currency: 'INR',
+        createdAt: now,
+        updatedAt: now,
+      };
+      db.wallets.push(wallet);
+    }
+    const balanceBefore = roundCurrency(wallet.balance);
+    const balanceAfter = roundCurrency(balanceBefore + creditAmount);
+    wallet.balance = balanceAfter;
+    wallet.totalCredited = roundCurrency((wallet.totalCredited || 0) + creditAmount);
+    if (type === 'CAPTAIN_EARNING') {
+      wallet.totalEarnings = roundCurrency((wallet.totalEarnings || 0) + creditAmount);
+    }
+    wallet.updatedAt = now;
+
+    const transaction = {
+      _id: newLocalId(),
+      userId: String(userId),
+      walletId: wallet._id,
+      rideId: rideId ? String(rideId) : null,
+      riderId: riderId ? String(riderId) : null,
+      captainId: captainId ? String(captainId) : null,
+      captainUserId: captainUserId ? String(captainUserId) : null,
+      type,
+      direction: 'CREDIT',
+      amount: creditAmount,
+      balanceBefore,
+      balanceAfter,
+      paymentMethod,
+      status: 'SUCCESS',
+      idempotencyKey,
+      description,
+      metadata,
+      createdAt: now,
+    };
+    db.transactions.push(transaction);
+    writeLocalDb(db);
+    return { wallet, transaction };
   }
 
   const creditAmount = roundCurrency(amount);
@@ -157,7 +240,51 @@ export async function debitWallet({
   session = null,
 }) {
   if (!isDbConnected()) {
-    throw new AppError(503, 'DB_UNAVAILABLE', 'Database connection is required for wallet debit');
+    if (env.nodeEnv === 'production') {
+      throw new AppError(503, 'DB_UNAVAILABLE', 'Database connection is required for wallet debit');
+    }
+    const debitAmount = roundCurrency(amount);
+    if (!Number.isFinite(debitAmount) || debitAmount <= 0) {
+      throw new AppError(400, 'VALIDATION_ERROR', 'Debit amount must be a positive number');
+    }
+    const db = readLocalDb();
+    if (idempotencyKey && db.transactions.some((t) => t.idempotencyKey === idempotencyKey)) {
+      throw new AppError(409, 'DUPLICATE_TRANSACTION', 'Duplicate wallet debit operation rejected');
+    }
+    let wallet = db.wallets.find((w) => String(w.userId) === String(userId));
+    const now = new Date().toISOString();
+    if (!wallet || roundCurrency(wallet.balance) < debitAmount) {
+      throw new AppError(400, 'INSUFFICIENT_BALANCE', 'Insufficient wallet balance');
+    }
+    const balanceBefore = roundCurrency(wallet.balance);
+    const balanceAfter = roundCurrency(balanceBefore - debitAmount);
+    wallet.balance = balanceAfter;
+    wallet.totalDebited = roundCurrency((wallet.totalDebited || 0) + debitAmount);
+    wallet.updatedAt = now;
+
+    const transaction = {
+      _id: newLocalId(),
+      userId: String(userId),
+      walletId: wallet._id,
+      rideId: rideId ? String(rideId) : null,
+      riderId: riderId ? String(riderId) : null,
+      captainId: captainId ? String(captainId) : null,
+      captainUserId: captainUserId ? String(captainUserId) : null,
+      type,
+      direction: 'DEBIT',
+      amount: debitAmount,
+      balanceBefore,
+      balanceAfter,
+      paymentMethod,
+      status: 'SUCCESS',
+      idempotencyKey,
+      description,
+      metadata,
+      createdAt: now,
+    };
+    db.transactions.push(transaction);
+    writeLocalDb(db);
+    return { wallet, transaction };
   }
 
   const debitAmount = roundCurrency(amount);
@@ -237,7 +364,25 @@ export async function getTransactionHistory({
   to,
 }) {
   if (!isDbConnected()) {
-    throw new AppError(503, 'DB_UNAVAILABLE', 'Database connection is required for transaction history');
+    if (env.nodeEnv === 'production') {
+      throw new AppError(503, 'DB_UNAVAILABLE', 'Database connection is required for transaction history');
+    }
+    const db = readLocalDb();
+    let list = db.transactions.filter((t) => String(t.userId) === String(userId));
+    if (type) list = list.filter((t) => t.type === type);
+    if (status) list = list.filter((t) => t.status === status);
+    list = [...list].sort((a, b) => new Date(b.createdAt) - new Date(a.createdAt));
+    const total = list.length;
+    const skip = (page - 1) * limit;
+    return {
+      transactions: list.slice(skip, skip + limit),
+      pagination: {
+        page,
+        limit,
+        total,
+        totalPages: Math.max(1, Math.ceil(total / limit)),
+      },
+    };
   }
 
   const query = { userId };
@@ -274,7 +419,30 @@ export async function getCaptainEarnings({
   limit = 10,
 }) {
   if (!isDbConnected()) {
-    throw new AppError(503, 'DB_UNAVAILABLE', 'Database connection is required for captain earnings');
+    if (env.nodeEnv === 'production') {
+      throw new AppError(503, 'DB_UNAVAILABLE', 'Database connection is required for captain earnings');
+    }
+    const wallet = await ensureWallet(captainUserId, 'CAPTAIN');
+    const db = readLocalDb();
+    const allEarnings = db.transactions
+      .filter((t) => String(t.captainUserId) === String(captainUserId) && t.type === 'CAPTAIN_EARNING' && t.status === 'SUCCESS')
+      .sort((a, b) => new Date(b.createdAt) - new Date(a.createdAt));
+    const total = allEarnings.length;
+    const skip = (page - 1) * limit;
+    const periodEarnings = roundCurrency(allEarnings.reduce((sum, t) => sum + Number(t.amount || 0), 0));
+    return {
+      totalEarnings: roundCurrency(wallet.totalEarnings || 0),
+      walletBalance: roundCurrency(wallet.balance || 0),
+      periodEarnings,
+      totalCompletedRides: total,
+      earnings: allEarnings.slice(skip, skip + limit),
+      pagination: {
+        page,
+        limit,
+        total,
+        totalPages: Math.max(1, Math.ceil(total / limit)),
+      },
+    };
   }
 
   const wallet = await ensureWallet(captainUserId, 'CAPTAIN');

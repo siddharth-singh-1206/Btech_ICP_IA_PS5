@@ -10,8 +10,12 @@ export const adminApi = {
   captains: (approvalStatus) => data(api.get('/admin/captains', {
     params: approvalStatus ? { approvalStatus } : {},
   })),
-  updateApproval: (id, approvalStatus) => data(
-    api.patch(`/admin/captains/${encodeURIComponent(id)}/approval`, { approvalStatus })
+  captainDetail: (id) => data(api.get(`/admin/captains/${encodeURIComponent(id)}`)),
+  updateApproval: (id, approvalStatus, rejectionReason) => data(
+    api.patch(`/admin/captains/${encodeURIComponent(id)}/approval`, {
+      approvalStatus,
+      ...(rejectionReason ? { rejectionReason } : {}),
+    })
   ),
   setBlocked: (id, blocked) => data(
     api.patch(`/admin/captains/${encodeURIComponent(id)}/block`, { blocked })

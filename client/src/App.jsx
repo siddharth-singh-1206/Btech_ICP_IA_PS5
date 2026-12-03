@@ -15,8 +15,12 @@ import TrackTrip from './apps/rider/pages/TrackTrip.jsx';
 
 function LoginPage({ onAuth }) {
   const navigate = useNavigate();
-  const [email, setEmail] = useState('rider@rapido.local');
-  const [password, setPassword] = useState('Rider@123');
+  const [mode, setMode] = useState('login');
+  const [name, setName] = useState('');
+  const [phone, setPhone] = useState('');
+  const [role, setRole] = useState('RIDER');
+  const [email, setEmail] = useState('rider');
+  const [password, setPassword] = useState('rider');
   const [error, setError] = useState('');
   const [loading, setLoading] = useState(false);
 
@@ -25,11 +29,14 @@ function LoginPage({ onAuth }) {
     setError('');
     setLoading(true);
     try {
-      const res = await authApi.login({ email, password });
+      const res =
+        mode === 'register'
+          ? await authApi.register({ name, email, phone, password, role })
+          : await authApi.login({ email, password });
       setAuthSession(res.data.token, res.data.user);
       onAuth(res.data.user);
-      const role = res.data.user.role;
-      navigate(role === 'CAPTAIN' ? '/captain' : role === 'ADMIN' ? '/admin' : '/rider');
+      const userRole = res.data.user.role;
+      navigate(userRole === 'CAPTAIN' ? '/captain' : userRole === 'ADMIN' ? '/admin' : '/rider');
     } catch (err) {
       setError(err.message);
     } finally {
@@ -38,15 +45,46 @@ function LoginPage({ onAuth }) {
   }
 
   return (
-    <div style={{ maxWidth: 420, margin: '40px auto', fontFamily: 'system-ui, sans-serif' }}>
-      <h2>Rapido-Lite Login</h2>
+    <div style={{ maxWidth: 420, margin: '40px auto', padding: '0 16px', fontFamily: 'system-ui, sans-serif' }}>
+      <h2 style={{ fontSize: 22, fontWeight: 700, marginBottom: 12 }}>
+        {mode === 'register' ? 'Create Rapido-Lite Account' : 'Rapido-Lite Login'}
+      </h2>
       <form onSubmit={handleSubmit} style={{ display: 'grid', gap: 12 }}>
+        {mode === 'register' && (
+          <>
+            <input
+              type="text"
+              placeholder="Full Name"
+              value={name}
+              onChange={(e) => setName(e.target.value)}
+              required
+              style={{ padding: '10px 12px', border: '1px solid #d4d4d4', borderRadius: 8 }}
+            />
+            <input
+              type="tel"
+              placeholder="Phone Number"
+              value={phone}
+              onChange={(e) => setPhone(e.target.value)}
+              required
+              style={{ padding: '10px 12px', border: '1px solid #d4d4d4', borderRadius: 8 }}
+            />
+            <select
+              value={role}
+              onChange={(e) => setRole(e.target.value)}
+              style={{ padding: '10px 12px', border: '1px solid #d4d4d4', borderRadius: 8 }}
+            >
+              <option value="RIDER">Rider</option>
+              <option value="CAPTAIN">Captain</option>
+            </select>
+          </>
+        )}
         <input
-          type="email"
-          placeholder="Email"
+          type="text"
+          placeholder="ID / Email (rider, captain, admin)"
           value={email}
           onChange={(e) => setEmail(e.target.value)}
           required
+          style={{ padding: '10px 12px', border: '1px solid #d4d4d4', borderRadius: 8 }}
         />
         <input
           type="password"
@@ -54,12 +92,33 @@ function LoginPage({ onAuth }) {
           value={password}
           onChange={(e) => setPassword(e.target.value)}
           required
+          minLength={4}
+          style={{ padding: '10px 12px', border: '1px solid #d4d4d4', borderRadius: 8 }}
         />
+        <div style={{ display: 'flex', gap: 8 }}>
+          <button type="button" onClick={() => { setMode('login'); setEmail('rider'); setPassword('rider'); }} style={{ flex: 1, padding: '6px 8px', fontSize: 12, border: '1px solid #d4d4d4', borderRadius: 6, background: '#f9fafb', cursor: 'pointer' }}>Rider (rider/rider)</button>
+          <button type="button" onClick={() => { setMode('login'); setEmail('captain'); setPassword('captain'); }} style={{ flex: 1, padding: '6px 8px', fontSize: 12, border: '1px solid #d4d4d4', borderRadius: 6, background: '#f9fafb', cursor: 'pointer' }}>Captain (captain/captain)</button>
+          <button type="button" onClick={() => { setMode('login'); setEmail('admin'); setPassword('admin'); }} style={{ flex: 1, padding: '6px 8px', fontSize: 12, border: '1px solid #d4d4d4', borderRadius: 6, background: '#f9fafb', cursor: 'pointer' }}>Admin (admin/admin)</button>
+        </div>
         {error && <div style={{ color: '#b91c1c', fontSize: 14 }}>{error}</div>}
-        <button type="submit" disabled={loading}>
-          {loading ? 'Signing in...' : 'Sign In'}
+        <button
+          type="submit"
+          disabled={loading}
+          style={{ padding: '10px 16px', background: '#FFD400', color: '#111111', fontWeight: 700, borderRadius: 8, border: 'none', cursor: 'pointer' }}
+        >
+          {loading ? 'Please wait...' : mode === 'register' ? 'Register' : 'Sign In'}
         </button>
       </form>
+      <button
+        type="button"
+        onClick={() => {
+          setError('');
+          setMode(mode === 'login' ? 'register' : 'login');
+        }}
+        style={{ marginTop: 12, background: 'none', border: 'none', color: '#2563EB', cursor: 'pointer', fontSize: 14, padding: 0 }}
+      >
+        {mode === 'login' ? 'Need an account? Register' : 'Already have an account? Sign In'}
+      </button>
     </div>
   );
 }

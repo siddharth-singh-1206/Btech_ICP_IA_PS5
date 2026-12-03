@@ -2,6 +2,7 @@ import crypto from 'crypto';
 import Ride from '../models/Ride.js';
 import { env } from '../config/env.js';
 import { isDbConnected } from '../config/db.js';
+import { readLocalDb, writeLocalDb } from '../config/localDb.js';
 import { AppError } from '../middlewares/error.middleware.js';
 import { getCaptainByUserId } from '../utils/captain.utils.js';
 
@@ -38,7 +39,7 @@ export function verifyOtpHash(candidateOtp, storedHash) {
  * the ride from ASSIGNED/ARRIVING -> IN_PROGRESS while consuming the OTP.
  */
 export async function verifyRideOtpAndStart({ rideId, captainUserId, otp, emitRideUpdate, emitAdminEvent }) {
-  if (!isDbConnected()) {
+  if (!isDbConnected() && env.nodeEnv === 'production') {
     throw new AppError(503, 'DB_UNAVAILABLE', 'Database connection is required for OTP verification');
   }
 
@@ -53,6 +54,62 @@ export async function verifyRideOtpAndStart({ rideId, captainUserId, otp, emitRi
   const captain = await getCaptainByUserId(captainUserId);
   if (!captain) {
     throw new AppError(403, 'FORBIDDEN', 'No captain profile associated with this account');
+  }
+
+  if (!isDbConnected()) {
+    const db = readLocalDb();
+    const ride = db.rides.find((r) => String(r._id) === String(rideId));
+    if (!ride) throw new AppError(404, 'NOT_FOUND', `Ride ${rideId} not found`);
+    if (!ride.captainId || String(ride.captainId) !== String(captain._id)) {
+      throw new AppError(403, 'FORBIDDEN', 'Only the assigned captain can verify OTP for this ride');
+    }
+    if (ride.otpVerified || ride.status === 'IN_PROGRESS' || ride.status === 'COMPLETED') {
+      throw new AppError(409, 'INVALID_STATE_TRANSITION', `Ride cannot verify OTP in status ${ride.status}`);
+    }
+    if (!['ASSIGNED', 'ARRIVING'].includes(ride.status)) {
+      throw new AppError(409, 'INVALID_STATE_TRANSITION', `Cannot verify OTP when ride status is ${ride.status}`);
+    }
+
+    const now = new Date();
+    const maxAttempts = ride.otpMaxAttempts || OTP_CONFIG.maxAttempts;
+    if (!ride.otpExpiresAt || now > new Date(ride.otpExpiresAt)) {
+      throw new AppError(400, 'OTP_EXPIRED', 'Ride OTP has expired');
+    }
+    if ((ride.otpAttempts || 0) >= maxAttempts) {
+      throw new AppError(429, 'OTP_MAX_ATTEMPTS', 'Maximum OTP verification attempts exceeded');
+    }
+
+    if (!verifyOtpHash(normalizedOtp, ride.otpHash)) {
+      ride.otpAttempts = (ride.otpAttempts || 0) + 1;
+      ride.updatedAt = now.toISOString();
+      writeLocalDb(db);
+      const remaining = Math.max(0, maxAttempts - ride.otpAttempts);
+      if (remaining === 0) {
+        throw new AppError(429, 'OTP_MAX_ATTEMPTS', 'Invalid OTP. Maximum verification attempts reached');
+      }
+      throw new AppError(400, 'INVALID_OTP', `Invalid OTP. ${remaining} attempt(s) remaining`);
+    }
+
+    ride.status = 'IN_PROGRESS';
+    ride.otpVerified = true;
+    ride.otpVerifiedAt = now.toISOString();
+    ride.startedAt = now.toISOString();
+    ride.otp = null;
+    ride.otpHash = null;
+    ride.updatedAt = now.toISOString();
+    writeLocalDb(db);
+
+    if (typeof emitRideUpdate === 'function') {
+      emitRideUpdate(ride, { captain: null, eta: null, otp: null });
+    }
+    if (typeof emitAdminEvent === 'function') {
+      emitAdminEvent('RIDE_STARTED', {
+        rideId: String(ride._id),
+        captainId: String(captain._id),
+        startedAt: now.toISOString(),
+      });
+    }
+    return ride;
   }
 
   const ride = await Ride.findById(rideId);

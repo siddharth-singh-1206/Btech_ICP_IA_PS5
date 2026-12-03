@@ -1,4 +1,5 @@
 import React from 'react';
+import { formatDistanceKm, formatDurationMin } from '../../../map/MapUtils.js';
 
 const PAYMENT_OPTIONS = [
   { id: 'CASH', label: 'Cash', desc: 'Pay captain directly' },
@@ -13,17 +14,35 @@ export default function FareCard({
   durationMin,
   fare,
   surge,
+  breakdown = null,
   paymentMethod = 'CASH',
   onPaymentMethodChange,
   isLoading = false,
+  isBooking = false,
+  isExpired = false,
   error = '',
   onRetry,
   onContinueToBook,
   isRouteFallback = false,
   routeWarning = '',
 }) {
-  const hasValidFare = !isLoading && !error && fare !== null && fare !== undefined && !Number.isNaN(Number(fare));
+  const hasValidFare =
+    !isLoading &&
+    !isExpired &&
+    !error &&
+    fare !== null &&
+    fare !== undefined &&
+    !Number.isNaN(Number(fare));
   const showSurge = surge !== null && surge !== undefined && Number(surge) > 1;
+  const breakdownItems = breakdown
+    ? [
+        { label: 'Base Fare', value: breakdown.baseFare },
+        { label: 'Distance Fare', value: breakdown.distanceFare },
+        { label: 'Time Fare', value: breakdown.timeFare },
+        { label: 'Surge', value: breakdown.surgeAmount },
+        { label: 'Discount', value: breakdown.discount ? -Math.abs(Number(breakdown.discount)) : null },
+      ].filter((item) => item.value !== null && item.value !== undefined && Number(item.value) !== 0)
+    : [];
 
   return (
     <div className="bg-[#FFFFFF] rounded-t-3xl border-t border-neutral-200 shadow-[0_-8px_28px_rgba(17,17,17,0.10)] px-4 pt-3 pb-6 sm:px-6">
@@ -72,7 +91,7 @@ export default function FareCard({
               Distance
             </p>
             <p className="text-sm font-bold text-[#111111] mt-0.5">
-              {distanceKm !== null && distanceKm !== undefined ? `${distanceKm} km` : '—'}
+              {formatDistanceKm(distanceKm)}
             </p>
           </div>
           <div className="rounded-xl bg-neutral-50 border border-neutral-200 px-3.5 py-2.5">
@@ -80,7 +99,7 @@ export default function FareCard({
               Est. Duration
             </p>
             <p className="text-sm font-bold text-[#111111] mt-0.5">
-              {durationMin !== null && durationMin !== undefined ? `${durationMin} min` : '—'}
+              {formatDurationMin(durationMin)}
             </p>
           </div>
         </div>
@@ -120,20 +139,37 @@ export default function FareCard({
             )}
           </div>
         ) : (
-          <div className="rounded-2xl border-2 border-[#111111] bg-[#FFD400]/15 p-4 flex items-center justify-between gap-3">
-            <div>
-              <p className="text-xs font-bold uppercase tracking-wider text-neutral-700">
-                Bike Taxi Fare
+          <div className="rounded-2xl border-2 border-[#111111] bg-[#FFD400]/15 p-4 space-y-2.5">
+            <div className="flex items-center justify-between gap-3">
+              <div>
+                <p className="text-xs font-bold uppercase tracking-wider text-neutral-700">
+                  Bike Taxi Fare
+                </p>
+                {showSurge && (
+                  <span className="inline-block mt-1 px-2 py-0.5 rounded-full bg-[#FFD400] text-[#111111] text-[11px] font-bold">
+                    {Number(surge).toFixed(1)}x Surge Applied
+                  </span>
+                )}
+              </div>
+              <p className="text-2xl font-extrabold text-[#111111]">
+                {hasValidFare ? `₹${Number(fare).toFixed(0)}` : isExpired ? 'Expired' : 'Unavailable'}
               </p>
-              {showSurge && (
-                <span className="inline-block mt-1 px-2 py-0.5 rounded-full bg-[#FFD400] text-[#111111] text-[11px] font-bold">
-                  {Number(surge).toFixed(1)}x Surge Applied
-                </span>
-              )}
             </div>
-            <p className="text-2xl font-extrabold text-[#111111]">
-              {hasValidFare ? `₹${Number(fare).toFixed(0)}` : 'Unavailable'}
-            </p>
+
+            {breakdownItems.length > 0 && (
+              <div className="border-t border-[#111111]/15 pt-2 space-y-1">
+                {breakdownItems.map((row) => (
+                  <div key={row.label} className="flex items-center justify-between text-xs text-neutral-700">
+                    <span>{row.label}</span>
+                    <span className="font-semibold">
+                      {Number(row.value) < 0
+                        ? `-₹${Math.abs(Number(row.value)).toFixed(0)}`
+                        : `₹${Number(row.value).toFixed(0)}`}
+                    </span>
+                  </div>
+                ))}
+              </div>
+            )}
           </div>
         )}
 
@@ -171,14 +207,24 @@ export default function FareCard({
           </div>
         </div>
 
-        {/* Continue to Book Button */}
+        {/* Book Ride Button */}
         <button
           type="button"
           onClick={onContinueToBook}
-          disabled={!hasValidFare}
-          className="w-full min-h-[50px] rounded-2xl bg-[#FFD400] text-[#111111] font-extrabold text-sm tracking-wide flex items-center justify-center hover:brightness-95 disabled:bg-neutral-200 disabled:text-neutral-500 disabled:cursor-not-allowed transition shadow-sm"
+          disabled={!hasValidFare || isBooking}
+          className="w-full min-h-[50px] rounded-2xl bg-[#FFD400] text-[#111111] font-extrabold text-sm tracking-wide flex items-center justify-center gap-2 hover:brightness-95 disabled:bg-neutral-200 disabled:text-neutral-500 disabled:cursor-not-allowed transition shadow-sm"
         >
-          Continue to Book
+          {isBooking ? (
+            <>
+              <span
+                className="w-4 h-4 rounded-full border-2 border-[#111111] border-t-transparent animate-spin"
+                aria-hidden="true"
+              />
+              Booking Ride...
+            </>
+          ) : (
+            'Book Ride'
+          )}
         </button>
       </div>
     </div>

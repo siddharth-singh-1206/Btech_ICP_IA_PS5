@@ -23,9 +23,11 @@ export default function CaptainActiveRidePage() {
     setError('');
     setBusy(true);
     try {
-      const result = action === 'start'
-        ? await captainApi.start(id, otp)
-        : await captainApi.complete(id);
+      const result = action === 'arrive'
+        ? await captainApi.arrive(id)
+        : action === 'start'
+          ? await captainApi.start(id, otp)
+          : await captainApi.complete(id);
       const updatedRide = result.ride || (result.status ? result : await captainApi.ride(id));
       setRide(updatedRide.ride || updatedRide);
       if (action === 'complete') setCompleted(true);
@@ -37,6 +39,7 @@ export default function CaptainActiveRidePage() {
   }
 
   const rideStatus = ride?.status;
+  const canArrive = rideStatus === 'ASSIGNED';
   const canStart = rideStatus === 'ARRIVING';
   const canComplete = rideStatus === 'IN_PROGRESS';
 
@@ -56,8 +59,10 @@ export default function CaptainActiveRidePage() {
         <a target="_blank" rel="noreferrer" href={`https://www.google.com/maps/dir/?api=1&destination=${encodeURIComponent(ride?.pickup?.address || '')}`}
           className="block rounded-xl border border-gray-200 p-3 text-center font-bold">Navigate to pickup</a>
         {error && <p role="alert" className="rounded-xl bg-red-50 p-3 text-sm text-red-700">{error}</p>}
-        <button disabled className="min-h-12 w-full rounded-xl bg-gray-100 font-black text-gray-500">Arrival action unavailable</button>
-        <p className="text-xs text-amber-800">Person 2’s ride API in this checkout does not provide an arrival endpoint.</p>
+        <button disabled={busy || !canArrive} onClick={() => transition('arrive')}
+          className="min-h-12 w-full rounded-xl bg-[#FFD400] font-black text-[#111111] disabled:opacity-40">
+          {rideStatus === 'ARRIVING' || rideStatus === 'IN_PROGRESS' || rideStatus === 'COMPLETED' ? 'Arrived at pickup' : 'Mark arrived at pickup'}
+        </button>
         <label className="block text-sm font-bold">Rider OTP
           <input inputMode="numeric" autoComplete="one-time-code" value={otp} onChange={(event) => setOtp(event.target.value)}
             className="mt-1 block min-h-12 w-full rounded-xl border border-gray-300 px-3 text-lg tracking-[0.3em]" />

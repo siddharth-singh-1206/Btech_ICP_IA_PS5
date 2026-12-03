@@ -40,6 +40,7 @@ export default function PickupSelector({
   const listboxId = `${inputId}-listbox`;
   const errorId = `${inputId}-error`;
   const [isFocused, setIsFocused] = React.useState(false);
+  const [activeIndex, setActiveIndex] = React.useState(-1);
 
   const displayValue = selectedAddress !== undefined ? selectedAddress : value;
   const hasValue = Boolean(displayValue && displayValue.trim().length > 0);
@@ -48,6 +49,28 @@ export default function PickupSelector({
     !disabled &&
     typeof onSelectSuggestion === 'function' &&
     (isSearching || suggestions.length > 0 || (hasValue && !error));
+
+  React.useEffect(() => {
+    setActiveIndex(-1);
+  }, [suggestions]);
+
+  function handleKeyDown(e) {
+    if (!showDropdown || suggestions.length === 0) return;
+
+    if (e.key === 'ArrowDown') {
+      e.preventDefault();
+      setActiveIndex((prev) => (prev + 1) % suggestions.length);
+    } else if (e.key === 'ArrowUp') {
+      e.preventDefault();
+      setActiveIndex((prev) => (prev <= 0 ? suggestions.length - 1 : prev - 1));
+    } else if (e.key === 'Enter' && activeIndex >= 0 && suggestions[activeIndex]) {
+      e.preventDefault();
+      handleSuggestionPick(suggestions[activeIndex]);
+    } else if (e.key === 'Escape') {
+      setIsFocused(false);
+      setActiveIndex(-1);
+    }
+  }
 
   function handleInputChange(e) {
     if (typeof onChange === 'function') {
@@ -124,8 +147,12 @@ export default function PickupSelector({
           role={typeof onSelectSuggestion === 'function' ? 'combobox' : undefined}
           aria-expanded={typeof onSelectSuggestion === 'function' ? showDropdown : undefined}
           aria-controls={showDropdown ? listboxId : undefined}
+          aria-activedescendant={
+            showDropdown && activeIndex >= 0 ? `${listboxId}-opt-${activeIndex}` : undefined
+          }
           value={displayValue}
           onChange={handleInputChange}
+          onKeyDown={handleKeyDown}
           onFocus={(e) => {
             setIsFocused(true);
             if (typeof onFocus === 'function') onFocus(e);
@@ -185,13 +212,16 @@ export default function PickupSelector({
               {suggestions.map((item, idx) => {
                 const { primary, secondary } = getSuggestionText(item);
                 const key = item?.id || item?.place_id || `${primary}-${idx}`;
+                const isActive = idx === activeIndex;
                 return (
-                  <li key={key} role="option" aria-selected={false}>
+                  <li key={key} id={`${listboxId}-opt-${idx}`} role="option" aria-selected={isActive}>
                     <button
                       type="button"
                       onMouseDown={(e) => e.preventDefault()}
                       onClick={() => handleSuggestionPick(item)}
-                      className="w-full text-left px-3.5 py-2.5 min-h-[44px] hover:bg-[#FFD400]/20 focus:bg-[#FFD400]/20 focus:outline-none transition flex items-start gap-2.5"
+                      className={`w-full text-left px-3.5 py-2.5 min-h-[44px] hover:bg-[#FFD400]/20 focus:bg-[#FFD400]/20 focus:outline-none transition flex items-start gap-2.5 ${
+                        isActive ? 'bg-[#FFD400]/25' : ''
+                      }`}
                     >
                       <span
                         className="mt-0.5 w-5 h-5 rounded-full bg-neutral-100 text-[#16A34A] text-xs font-bold flex items-center justify-center shrink-0"

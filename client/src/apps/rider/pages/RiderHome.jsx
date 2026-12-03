@@ -5,11 +5,14 @@ import DropSelector from '../components/DropSelector.jsx';
 import RouteMap from '../components/RouteMap.jsx';
 import {
   formatCoordinates,
+  formatDistanceKm,
+  formatDurationMin,
   isValidPoint,
   reverseGeocode,
   searchLocations,
 } from '../../../map/MapUtils.js';
 import { fetchRoute } from '../../../map/Routing.js';
+import { getNearbyCaptains } from '../services/rideService.js';
 
 const ESTIMATE_STORAGE_KEY = 'rapido_fare_estimate_state';
 
@@ -44,6 +47,7 @@ export default function RiderHome() {
 
   const [routeInfo, setRouteInfo] = useState(null);
   const [isRouting, setIsRouting] = useState(false);
+  const [nearbyCaptains, setNearbyCaptains] = useState([]);
   const [statusMessage, setStatusMessage] = useState('');
 
   const destinationInputRef = useRef(null);
@@ -120,6 +124,35 @@ export default function RiderHome() {
       controller.abort();
     };
   }, [dropAddress, dropPoint]);
+
+  // Fetch actual nearby online captains around pickup point
+  useEffect(() => {
+    if (!isValidPoint(pickupPoint)) {
+      setNearbyCaptains([]);
+      return;
+    }
+
+    let active = true;
+    const controller = new AbortController();
+
+    async function loadNearby() {
+      try {
+        const list = await getNearbyCaptains(pickupPoint, { signal: controller.signal });
+        if (active) setNearbyCaptains(list);
+      } catch {
+        if (active) setNearbyCaptains([]);
+      }
+    }
+
+    loadNearby();
+    const interval = setInterval(loadNearby, 15000);
+
+    return () => {
+      active = false;
+      controller.abort();
+      clearInterval(interval);
+    };
+  }, [pickupPoint]);
 
   // Fetch OSRM route whenever both pickup and destination coordinates are set
   useEffect(() => {
@@ -213,9 +246,15 @@ export default function RiderHome() {
         await resolveAndSetPickup(point);
         setIsLocating(false);
       },
-      () => {
+      (err) => {
         setIsLocating(false);
-        setPickupError('Location permission denied or unavailable. Tap the map to set pickup.');
+        if (err?.code === 1) {
+          setPickupError('Location permission denied. Enable GPS or tap the map to set pickup.');
+        } else if (err?.code === 3) {
+          setPickupError('Location request timed out. Tap the map or search your pickup.');
+        } else {
+          setPickupError('Current location unavailable. Tap the map to set pickup.');
+        }
       },
       { enableHighAccuracy: true, timeout: 10000 }
     );
@@ -317,10 +356,14 @@ export default function RiderHome() {
             </div>
           </div>
 
-          <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-white/10 text-xs font-medium text-[#FFFFFF]">
+          <button
+            type="button"
+            onClick={() => navigate('/rider/history')}
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full bg-white/10 hover:bg-white/20 text-xs font-semibold text-[#FFFFFF] transition"
+          >
             <span className="w-2 h-2 rounded-full bg-[#FFD400]" aria-hidden="true" />
-            Rider
-          </span>
+            Rides &amp; Wallet
+          </button>
         </div>
       </header>
 
@@ -334,12 +377,47 @@ export default function RiderHome() {
           <RouteMap
             pickup={pickupPoint}
             drop={dropPoint}
+            nearbyCaptains={nearbyCaptains}
             routeGeometry={routeInfo?.geometry || []}
             isFallbackRoute={Boolean(routeInfo?.isFallback)}
             onPickupDragEnd={resolveAndSetPickup}
             onDropDragEnd={resolveAndSetDrop}
             onMapClick={handleMapClick}
           />
+
+          {isValidPoint(pickupPoint) && (
+            <div className="absolute bottom-4 left-3 z-10 px-3 py-1.5 rounded-full bg-[#111111]/90 text-[#FFD400] text-[11px] font-bold shadow-md">
+              {nearbyCaptains.length > 0
+                ? `${nearbyCaptains.length} bike${nearbyCaptains.length > 1 ? 's' : ''} nearby`
+                : 'No bikes online nearby'}
+            </div>
+          )}
+
+          {/* Tap-to-Set Mode Pill */}
+          <div className="absolute top-3 left-3 z-10 inline-flex items-center rounded-full bg-[#FFFFFF]/95 border border-neutral-300 shadow-md p-1 text-[11px] font-semibold">
+            <button
+              type="button"
+              onClick={() => setActiveField('pickup')}
+              className={`px-2.5 py-1 rounded-full transition ${
+                activeField === 'pickup'
+                  ? 'bg-[#16A34A] text-[#FFFFFF]'
+                  : 'text-neutral-600 hover:text-[#111111]'
+              }`}
+            >
+              Tap: Pickup
+            </button>
+            <button
+              type="button"
+              onClick={() => setActiveField('drop')}
+              className={`px-2.5 py-1 rounded-full transition ${
+                activeField === 'drop'
+                  ? 'bg-[#111111] text-[#FFD400]'
+                  : 'text-neutral-600 hover:text-[#111111]'
+              }`}
+            >
+              Tap: Drop
+            </button>
+          </div>
 
           {/* Floating Locate Me Button */}
           <button
@@ -480,8 +558,8 @@ export default function RiderHome() {
                   }`}
                 >
                   <div className="flex items-center justify-between font-semibold">
-                    <span>Distance: {routeInfo.distanceKm} km</span>
-                    <span>ETA: {routeInfo.durationMin} min</span>
+                    <span>Distance: {formatDistanceKm(routeInfo.distanceKm)}</span>
+                    <span>ETA: {formatDurationMin(routeInfo.durationMin)}</span>
                   </div>
                   {routeInfo.isFallback && routeInfo.warning && (
                     <p className="mt-1 text-[11px] text-neutral-700">{routeInfo.warning}</p>

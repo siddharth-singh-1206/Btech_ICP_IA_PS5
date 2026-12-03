@@ -3,8 +3,10 @@ import path from 'path';
 import { fileURLToPath } from 'url';
 import mongoose from 'mongoose';
 import Offer from '../models/Offer.js';
+import User from '../models/User.js';
 import { env } from '../config/env.js';
 import { isDbConnected, supportsTransactions } from '../config/db.js';
+import { getLocalUserById, newLocalId, readLocalDb, writeLocalDb } from '../config/localDb.js';
 import { AppError } from '../middlewares/error.middleware.js';
 import { estimateEtaMinutes, haversineDistanceKm, isValidCoordinates } from '../utils/geo.utils.js';
 
@@ -160,16 +162,36 @@ export async function updateCaptainLocation(userId, { lat, lng, heading = 0, spe
     return updated;
   }
 
-  // Fallback to mock store
-  const existing = getMockCaptainByUserId(userId);
-  if (!existing) {
-    return upsertMockCaptain({ userId, lat, lng, heading, speed });
+  // Local JSON DB fallback
+  const db = readLocalDb();
+  let cap = db.captains.find((c) => String(c.userId) === String(userId));
+  if (!cap) {
+    cap = {
+      _id: newLocalId(),
+      userId: String(userId),
+      approvalStatus: 'APPROVED',
+      isOnline: true,
+      isAvailable: true,
+      activeRideId: null,
+      vehicleNumber: 'KA-01-SIM-001',
+      vehicleModel: 'Honda Activa',
+      location: { type: 'Point', coordinates: [lng, lat] },
+      heading,
+      speed,
+      lastLocationAt: now.toISOString(),
+      createdAt: now.toISOString(),
+      updatedAt: now.toISOString(),
+    };
+    db.captains.push(cap);
+  } else {
+    cap.location = { type: 'Point', coordinates: [lng, lat] };
+    cap.heading = heading;
+    cap.speed = speed;
+    cap.lastLocationAt = now.toISOString();
+    cap.updatedAt = now.toISOString();
   }
-  existing.location = { type: 'Point', coordinates: [lng, lat] };
-  existing.heading = heading;
-  existing.speed = speed;
-  existing.lastLocationAt = now;
-  return existing;
+  writeLocalDb(db);
+  return cap;
 }
 
 async function fetchRideById(rideId) {
@@ -177,7 +199,8 @@ async function fetchRideById(rideId) {
   if (RideModel && isDbConnected()) {
     return RideModel.findById(rideId);
   }
-  return mockStore.rides.get(String(rideId)) || null;
+  const db = readLocalDb();
+  return db.rides.find((r) => String(r._id) === String(rideId)) || mockStore.rides.get(String(rideId)) || null;
 }
 
 async function fetchEligibleCaptains() {
@@ -195,7 +218,8 @@ async function fetchEligibleCaptains() {
     }).lean();
   }
 
-  return Array.from(mockStore.captains.values()).filter(
+  const db = readLocalDb();
+  return db.captains.filter(
     (c) =>
       c.approvalStatus === 'APPROVED' &&
       c.isBlocked !== true &&
@@ -203,7 +227,7 @@ async function fetchEligibleCaptains() {
       c.isAvailable === true &&
       c.activeRideId === null &&
       c.lastLocationAt &&
-      c.lastLocationAt >= staleCutoff
+      new Date(c.lastLocationAt) >= staleCutoff
   );
 }
 
@@ -213,8 +237,9 @@ async function getTriedCaptainIdsForRide(rideId) {
     const offers = await Offer.find({ rideId }).select('captainId').lean();
     return new Set(offers.map((o) => String(o.captainId)));
   }
+  const db = readLocalDb();
   const tried = new Set();
-  for (const offer of mockStore.offers.values()) {
+  for (const offer of db.offers) {
     if (String(offer.rideId) === String(rideId)) {
       tried.add(String(offer.captainId));
     }
@@ -235,19 +260,20 @@ async function createOfferRecord({ rideId, captainId, radiusKm, distanceToPickup
     });
   }
 
-  const id = String(new mongoose.Types.ObjectId());
+  const db = readLocalDb();
   const offer = {
-    _id: id,
+    _id: newLocalId(),
     rideId: String(rideId),
     captainId: String(captainId),
     radiusKm,
     distanceToPickupKm,
     status: 'PENDING',
-    expiresAt,
+    expiresAt: expiresAt instanceof Date ? expiresAt.toISOString() : expiresAt,
     respondedAt: null,
-    createdAt: new Date(),
+    createdAt: new Date().toISOString(),
   };
-  mockStore.offers.set(id, offer);
+  db.offers.push(offer);
+  writeLocalDb(db);
   return offer;
 }
 
@@ -281,9 +307,12 @@ async function markRideNoCaptain(ride) {
       { $set: { status: 'NO_CAPTAIN' } }
     );
   } else {
-    const r = mockStore.rides.get(rideId);
+    const db = readLocalDb();
+    const r = db.rides.find((item) => String(item._id) === rideId);
     if (r && r.status === 'SEARCHING') {
       r.status = 'NO_CAPTAIN';
+      r.updatedAt = new Date().toISOString();
+      writeLocalDb(db);
     }
   }
 
@@ -311,8 +340,9 @@ async function getCaptainsWithActivePendingOffers() {
       .lean();
     return new Set(pending.map((o) => String(o.captainId)));
   }
+  const db = readLocalDb();
   const busy = new Set();
-  for (const offer of mockStore.offers.values()) {
+  for (const offer of db.offers) {
     if (offer.status === 'PENDING' && new Date(offer.expiresAt) > now) {
       busy.add(String(offer.captainId));
     }
@@ -327,7 +357,8 @@ async function hasActivePendingOfferForRide(rideId) {
     const existing = await Offer.findOne({ rideId, status: 'PENDING', expiresAt: { $gt: now } }).lean();
     return existing;
   }
-  for (const offer of mockStore.offers.values()) {
+  const db = readLocalDb();
+  for (const offer of db.offers) {
     if (String(offer.rideId) === String(rideId) && offer.status === 'PENDING' && new Date(offer.expiresAt) > now) {
       return offer;
     }
@@ -520,11 +551,13 @@ async function handleOfferTimeout(offerId, rideId) {
       { new: true }
     );
   } else {
-    const o = mockStore.offers.get(String(offerId));
+    const db = readLocalDb();
+    const o = db.offers.find((item) => String(item._id) === String(offerId));
     if (o && o.status === 'PENDING') {
       o.status = 'EXPIRED';
-      o.respondedAt = now;
+      o.respondedAt = now.toISOString();
       expiredOffer = o;
+      writeLocalDb(db);
     }
   }
 
@@ -552,7 +585,8 @@ export async function acceptOffer(offerId, captainUserId) {
   if (CaptainModel && isDbConnected()) {
     captainDoc = await CaptainModel.findOne({ userId: captainUserId });
   } else {
-    captainDoc = getMockCaptainByUserId(captainUserId);
+    const db = readLocalDb();
+    captainDoc = db.captains.find((c) => String(c.userId) === String(captainUserId)) || getMockCaptainByUserId(captainUserId);
   }
 
   if (!captainDoc) {
@@ -561,53 +595,66 @@ export async function acceptOffer(offerId, captainUserId) {
 
   const captainId = String(captainDoc._id);
 
-  // Mock path when Person 2/4 models or DB are not present
+  // Local JSON DB path when DB is offline
   if (!RideModel || !CaptainModel || !isDbConnected()) {
-    const offer = mockStore.offers.get(String(offerId));
+    const db = readLocalDb();
+    const capInDb = db.captains.find((c) => String(c.userId) === String(captainUserId));
+    if (!capInDb) {
+      throw new AppError(403, 'FORBIDDEN', 'No captain profile associated with this account');
+    }
+    const cid = String(capInDb._id);
+    const offer = db.offers.find((o) => String(o._id) === String(offerId));
     if (!offer) {
       throw new AppError(404, 'NOT_FOUND', 'Offer not found');
     }
-    if (String(offer.captainId) !== captainId) {
+    if (String(offer.captainId) !== cid) {
       throw new AppError(403, 'FORBIDDEN', 'This offer does not belong to you');
     }
     if (offer.status === 'EXPIRED' || new Date(offer.expiresAt) <= now) {
       offer.status = 'EXPIRED';
+      writeLocalDb(db);
       throw new AppError(409, 'OFFER_EXPIRED', 'Offer has expired');
     }
     if (offer.status !== 'PENDING') {
       throw new AppError(409, 'OFFER_EXPIRED', `Offer is no longer pending (${offer.status})`);
     }
-    if (!captainDoc.isAvailable || captainDoc.activeRideId) {
+    if (!capInDb.isAvailable || capInDb.activeRideId) {
       throw new AppError(409, 'CAPTAIN_BUSY', 'Captain is already assigned to another ride');
     }
 
-    const ride = mockStore.rides.get(String(offer.rideId));
+    const ride = db.rides.find((r) => String(r._id) === String(offer.rideId));
     if (!ride || ride.status !== 'SEARCHING' || ride.captainId) {
       throw new AppError(409, 'RIDE_ALREADY_ASSIGNED', 'Ride is no longer available');
     }
 
+    const nowIso = now.toISOString();
     offer.status = 'ACCEPTED';
-    offer.respondedAt = now;
-    captainDoc.isAvailable = false;
-    captainDoc.activeRideId = ride._id;
+    offer.respondedAt = nowIso;
+    capInDb.isAvailable = false;
+    capInDb.activeRideId = ride._id;
+    capInDb.updatedAt = nowIso;
     ride.status = 'ASSIGNED';
-    ride.captainId = captainId;
-    ride.assignedAt = now;
+    ride.captainId = cid;
+    ride.assignedAt = nowIso;
+    ride.updatedAt = nowIso;
+    writeLocalDb(db);
 
     clearRideTimer(ride._id);
     clearDispatchDeadlineTimer(ride._id);
     const eta = estimateEtaMinutes(offer.distanceToPickupKm);
+    const capUser = getLocalUserById(capInDb.userId);
 
     emitEvent(`user:${ride.riderId}`, 'ride:update', {
       rideId: ride._id,
       status: 'ASSIGNED',
       captain: {
-        id: captainDoc._id,
-        name: captainDoc.name,
-        phone: captainDoc.phone,
-        vehicleNumber: captainDoc.vehicleNumber,
-        vehicleModel: captainDoc.vehicleModel,
-        location: captainDoc.location,
+        id: capInDb._id,
+        name: capUser?.name || null,
+        phone: capUser?.phone || null,
+        rating: capInDb.rating ?? null,
+        vehicleNumber: capInDb.vehicleNumber,
+        vehicleModel: capInDb.vehicleModel,
+        location: capInDb.location,
       },
       eta,
       otp: ride.otp,
@@ -615,8 +662,8 @@ export async function acceptOffer(offerId, captainUserId) {
 
     emitEvent('admin:live', 'admin:live', {
       type: 'RIDE_ASSIGNED',
-      timestamp: now.toISOString(),
-      data: { rideId: ride._id, captainId, offerId: offer._id },
+      timestamp: nowIso,
+      data: { rideId: ride._id, captainId: cid, offerId: offer._id },
     });
 
     return { ride, offer, eta };
@@ -709,12 +756,18 @@ export async function acceptOffer(offerId, captainUserId) {
   clearDispatchDeadlineTimer(assignedRide._id);
 
   const eta = estimateEtaMinutes(acceptedOffer.distanceToPickupKm);
+  const captainUser = lockedCaptain.userId
+    ? await User.findById(lockedCaptain.userId).select('name phone').lean()
+    : null;
 
   emitEvent(`user:${assignedRide.riderId}`, 'ride:update', {
     rideId: String(assignedRide._id),
     status: 'ASSIGNED',
     captain: {
       id: String(lockedCaptain._id),
+      name: captainUser?.name || null,
+      phone: captainUser?.phone || null,
+      rating: lockedCaptain.rating ?? null,
       vehicleNumber: lockedCaptain.vehicleNumber,
       vehicleModel: lockedCaptain.vehicleModel,
       location: lockedCaptain.location,
@@ -744,7 +797,8 @@ export async function declineOffer(offerId, captainUserId) {
   if (CaptainModel && isDbConnected()) {
     captainDoc = await CaptainModel.findOne({ userId: captainUserId });
   } else {
-    captainDoc = getMockCaptainByUserId(captainUserId);
+    const db = readLocalDb();
+    captainDoc = db.captains.find((c) => String(c.userId) === String(captainUserId)) || getMockCaptainByUserId(captainUserId);
   }
 
   if (!captainDoc) {
@@ -755,17 +809,21 @@ export async function declineOffer(offerId, captainUserId) {
   let declinedOffer = null;
 
   if (!RideModel || !isDbConnected()) {
-    const offer = mockStore.offers.get(String(offerId));
+    const db = readLocalDb();
+    const capInDb = db.captains.find((c) => String(c.userId) === String(captainUserId));
+    if (!capInDb) throw new AppError(403, 'FORBIDDEN', 'No captain profile associated with this account');
+    const offer = db.offers.find((o) => String(o._id) === String(offerId));
     if (!offer) throw new AppError(404, 'NOT_FOUND', 'Offer not found');
-    if (String(offer.captainId) !== captainId) {
+    if (String(offer.captainId) !== String(capInDb._id)) {
       throw new AppError(403, 'FORBIDDEN', 'This offer does not belong to you');
     }
     if (offer.status !== 'PENDING') {
       throw new AppError(409, 'OFFER_EXPIRED', `Offer is already ${offer.status}`);
     }
     offer.status = 'DECLINED';
-    offer.respondedAt = now;
+    offer.respondedAt = now.toISOString();
     declinedOffer = offer;
+    writeLocalDb(db);
   } else {
     declinedOffer = await Offer.findOneAndUpdate(
       { _id: offerId, captainId, status: 'PENDING' },
@@ -801,7 +859,8 @@ export async function getDispatchStatus(rideId) {
   if (RideModel && isDbConnected()) {
     offers = await Offer.find({ rideId }).sort({ createdAt: 1 }).lean();
   } else {
-    offers = Array.from(mockStore.offers.values()).filter((o) => String(o.rideId) === String(rideId));
+    const db = readLocalDb();
+    offers = db.offers.filter((o) => String(o.rideId) === String(rideId));
   }
 
   return {

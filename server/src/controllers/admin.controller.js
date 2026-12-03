@@ -1,4 +1,5 @@
 import Captain from '../models/Captain.js';
+import Ride from '../models/Ride.js';
 import AdminSettings from '../models/AdminSettings.js';
 import Ride from '../models/Ride.js';
 import User from '../models/User.js';
@@ -17,13 +18,16 @@ const settingFields = [
 ];
 
 function requireDatabase() {
-  if (!isDbConnected()) {
+  if (!isDbConnected() && env.nodeEnv === 'production') {
     throw new AppError(503, 'DB_UNAVAILABLE', 'Database connection is unavailable');
   }
 }
 
 function captainView(captain) {
-  const user = captain.userId;
+  const user =
+    captain.userId && typeof captain.userId === 'object'
+      ? captain.userId
+      : getLocalUserById(captain.userId);
   const activeRideId = captain.activeRideId ? String(captain.activeRideId) : null;
   return {
     id: String(captain._id),
@@ -31,6 +35,9 @@ function captainView(captain) {
     email: user?.email,
     phone: user?.phone,
     approvalStatus: captain.approvalStatus,
+    rejectionReason: captain.rejectionReason || null,
+    reviewedBy: captain.reviewedBy ? String(captain.reviewedBy) : null,
+    reviewedAt: captain.reviewedAt || null,
     isBlocked: captain.isBlocked,
     isOnline: captain.isOnline,
     isAvailable: captain.isAvailable,
@@ -49,11 +56,24 @@ function captainView(captain) {
 export async function listCaptains(req, res) {
   requireDatabase();
   const allowedStatuses = ['PENDING', 'APPROVED', 'REJECTED', 'BLOCKED'];
+  if (req.query.approvalStatus && !allowedStatuses.includes(req.query.approvalStatus)) {
+    throw new AppError(400, 'VALIDATION_ERROR', 'Invalid approvalStatus filter');
+  }
+
+  if (!isDbConnected()) {
+    const db = readLocalDb();
+    let list = db.captains;
+    if (req.query.approvalStatus) {
+      if (req.query.approvalStatus === 'BLOCKED') list = list.filter((c) => c.isBlocked);
+      else if (req.query.approvalStatus === 'APPROVED') list = list.filter((c) => c.approvalStatus === 'APPROVED' && !c.isBlocked);
+      else list = list.filter((c) => c.approvalStatus === req.query.approvalStatus);
+    }
+    list = [...list].sort((a, b) => new Date(b.createdAt) - new Date(a.createdAt));
+    return sendSuccess(res, { captains: list.map(captainView) }, 'Captain applications');
+  }
+
   const query = {};
   if (req.query.approvalStatus) {
-    if (!allowedStatuses.includes(req.query.approvalStatus)) {
-      throw new AppError(400, 'VALIDATION_ERROR', 'Invalid approvalStatus filter');
-    }
     if (req.query.approvalStatus === 'BLOCKED') query.isBlocked = true;
     else {
       query.approvalStatus = req.query.approvalStatus;
@@ -64,22 +84,75 @@ export async function listCaptains(req, res) {
   return sendSuccess(res, { captains: captains.map(captainView) }, 'Captain applications');
 }
 
+export async function getCaptainById(req, res) {
+  requireDatabase();
+  if (!isDbConnected()) {
+    const db = readLocalDb();
+    const captain = db.captains.find((c) => String(c._id) === String(req.params.id));
+    if (!captain) throw new AppError(404, 'NOT_FOUND', 'Captain not found');
+    return sendSuccess(
+      res,
+      {
+        captain: {
+          ...captainView(captain),
+          drivingLicence: captain.drivingLicence || null,
+        },
+      },
+      'Captain application details'
+    );
+  }
+  const captain = await Captain.findById(req.params.id)
+    .populate('userId', 'name email phone')
+    .select('+drivingLicence.dataUrl')
+    .lean();
+  if (!captain) throw new AppError(404, 'NOT_FOUND', 'Captain not found');
+  return sendSuccess(
+    res,
+    {
+      captain: {
+        ...captainView(captain),
+        drivingLicence: captain.drivingLicence || null,
+      },
+    },
+    'Captain application details'
+  );
+}
+
 export async function updateCaptainApproval(req, res) {
   requireDatabase();
-  const { approvalStatus } = req.body;
+  const { approvalStatus, rejectionReason } = req.body;
   if (!['APPROVED', 'REJECTED'].includes(approvalStatus)) {
     throw new AppError(400, 'VALIDATION_ERROR', 'approvalStatus must be APPROVED or REJECTED');
   }
 
+  const trimmedReason = typeof rejectionReason === 'string' ? rejectionReason.trim() : '';
+
+  if (!isDbConnected()) {
+    const db = readLocalDb();
+    const captain = db.captains.find((c) => String(c._id) === String(req.params.id));
+    if (!captain) throw new AppError(404, 'NOT_FOUND', 'Captain not found');
+    captain.approvalStatus = approvalStatus;
+    captain.isBlocked = false;
+    captain.reviewedBy = String(req.user._id);
+    captain.reviewedAt = new Date().toISOString();
+    captain.rejectionReason = approvalStatus === 'REJECTED' ? trimmedReason || 'Application rejected by admin' : null;
+    if (approvalStatus === 'REJECTED') captain.isOnline = false;
+    captain.updatedAt = captain.reviewedAt;
+    writeLocalDb(db);
+    return sendSuccess(res, { captain: captainView(captain) }, 'Captain approval updated');
+  }
+  const updateSet = {
+    approvalStatus,
+    isBlocked: false,
+    reviewedBy: req.user._id,
+    reviewedAt: new Date(),
+    rejectionReason: approvalStatus === 'REJECTED' ? trimmedReason || 'Application rejected by admin' : null,
+    ...(approvalStatus === 'REJECTED' ? { isOnline: false } : {}),
+  };
+
   const captain = await Captain.findByIdAndUpdate(
     req.params.id,
-    {
-      $set: {
-        approvalStatus,
-        isBlocked: false,
-        ...(approvalStatus === 'REJECTED' ? { isOnline: false } : {}),
-      },
-    },
+    { $set: updateSet },
     { new: true, runValidators: true }
   ).populate('userId', 'name email phone');
   if (!captain) throw new AppError(404, 'NOT_FOUND', 'Captain not found');
@@ -90,6 +163,23 @@ export async function setCaptainBlocked(req, res) {
   requireDatabase();
   if (typeof req.body.blocked !== 'boolean') {
     throw new AppError(400, 'VALIDATION_ERROR', 'blocked must be a boolean');
+  }
+
+  if (!isDbConnected()) {
+    const db = readLocalDb();
+    const captain = db.captains.find((c) => String(c._id) === String(req.params.id));
+    if (!captain) throw new AppError(404, 'NOT_FOUND', 'Captain not found');
+    if (req.body.blocked && (captain.approvalStatus !== 'APPROVED' || captain.isBlocked)) {
+      throw new AppError(409, 'CAPTAIN_NOT_APPROVED', 'Only approved captains can be blocked');
+    }
+    if (!req.body.blocked && !captain.isBlocked) {
+      throw new AppError(409, 'CAPTAIN_NOT_BLOCKED', 'Captain is not blocked');
+    }
+    captain.isBlocked = req.body.blocked;
+    if (req.body.blocked) captain.isOnline = false;
+    captain.updatedAt = new Date().toISOString();
+    writeLocalDb(db);
+    return sendSuccess(res, { captain: captainView(captain) }, req.body.blocked ? 'Captain blocked' : 'Captain unblocked');
   }
 
   const captain = await Captain.findById(req.params.id);
@@ -202,6 +292,10 @@ export async function getStats(_req, res) {
 
 export async function getSettings(_req, res) {
   requireDatabase();
+  if (!isDbConnected()) {
+    const db = readLocalDb();
+    return sendSuccess(res, { settings: db.settings }, 'Pricing settings (local DB)');
+  }
   const settings = await AdminSettings.findOneAndUpdate(
     { key: 'default' },
     { $setOnInsert: { key: 'default' } },
@@ -232,6 +326,13 @@ export async function updateSettings(req, res) {
     (field === 'surgeCap' && value < 1)
   ));
   if (invalid) throw new AppError(400, 'VALIDATION_ERROR', `Invalid value for ${invalid[0]}`);
+
+  if (!isDbConnected()) {
+    const db = readLocalDb();
+    db.settings = { ...db.settings, ...updates };
+    writeLocalDb(db);
+    return sendSuccess(res, { settings: db.settings }, 'Pricing settings updated (local DB)');
+  }
 
   const settings = await AdminSettings.findOneAndUpdate(
     { key: 'default' },
