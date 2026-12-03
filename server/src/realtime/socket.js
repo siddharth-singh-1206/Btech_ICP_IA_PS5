@@ -70,9 +70,11 @@ export function initSocketServer(httpServer) {
           return next(new Error('UNAUTHORIZED: Invalid or inactive user'));
         }
         socket.user = user;
-      } else {
+      } else if (env.nodeEnv !== 'production') {
         // Allows socket testing in mock mode if DB is offline
         socket.user = { _id: decoded.sub, role: decoded.role, email: decoded.email, name: 'User' };
+      } else {
+        return next(new Error('DB_UNAVAILABLE: Database connection is unavailable'));
       }
 
       next();
@@ -165,9 +167,9 @@ export function initSocketServer(httpServer) {
       }
     });
 
-    // Optional room subscription for ride updates
+    // Optional room subscription for ride updates (restricted to ADMIN; riders receive updates on user:<id>)
     socket.on('ride:join', ({ rideId } = {}) => {
-      if (rideId) socket.join(`ride:${rideId}`);
+      if (role === 'ADMIN' && rideId) socket.join(`ride:${rideId}`);
     });
   });
 
