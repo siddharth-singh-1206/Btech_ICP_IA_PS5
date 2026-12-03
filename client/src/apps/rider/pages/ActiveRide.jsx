@@ -3,6 +3,8 @@ import { useLocation, useNavigate, useParams } from 'react-router-dom';
 import RouteMap from '../components/RouteMap.jsx';
 import { cancelRide, getRideById, payForRide, submitRideRating } from '../services/rideService.js';
 import { createSocketClient, getAuthToken } from '../../../services/api.js';
+import { cancelRide, getRideById } from '../services/rideService.js';
+import api, { createSocketClient, getAuthToken } from '../../../services/api.js';
 import { fetchRoute } from '../../../map/Routing.js';
 import { formatDurationMin, isValidPoint, normalizePoint } from '../../../map/MapUtils.js';
 
@@ -77,6 +79,30 @@ export default function ActiveRide() {
   const [liveCaptainLocation, setLiveCaptainLocation] = useState(null);
   const [lastLocationAt, setLastLocationAt] = useState(null);
   const [isLocationStale, setIsLocationStale] = useState(false);
+  const [shareUrl, setShareUrl] = useState('');
+  const [sosNotice, setSosNotice] = useState('');
+
+  async function handleShareTrip() {
+    try {
+      const res = await api.post(`/rides/${encodeURIComponent(rideId)}/share`);
+      const path = res?.data?.trackPath;
+      if (path) setShareUrl(`${window.location.origin}${path}`);
+    } catch (err) {
+      setCancelError(err.message || 'Unable to generate share link');
+    }
+  }
+
+  async function handleTriggerSos() {
+    try {
+      const res = await api.post(`/rides/${encodeURIComponent(rideId)}/sos`, {
+        lat: liveCaptainLocation?.latitude ?? ride?.pickup?.lat ?? null,
+        lng: liveCaptainLocation?.longitude ?? ride?.pickup?.lng ?? null,
+      });
+      setSosNotice(res?.data?.notice || 'SOS incident logged for safety review.');
+    } catch (err) {
+      setCancelError(err.message || 'Unable to log SOS incident');
+    }
+  }
 
   const loadRide = useCallback(async (signal) => {
     if (!rideId) {
@@ -647,62 +673,35 @@ export default function ActiveRide() {
               </div>
             )}
 
-            {/* Completed Ride: Payment & Rating */}
-            {currentStatus === 'COMPLETED' && (
-              <div className="rounded-2xl border border-neutral-200 bg-neutral-50 p-3.5 space-y-3">
-                <div className="flex items-center justify-between gap-2">
-                  <div>
-                    <p className="text-xs font-bold text-[#111111]">
-                      Payment Status: {ride?.paymentStatus || 'PENDING'}
-                    </p>
-                    {paymentMessage && <p className="text-xs text-[#16A34A] mt-0.5">{paymentMessage}</p>}
-                  </div>
-                  {ride?.paymentStatus !== 'PAID' && (
-                    <button
-                      type="button"
-                      onClick={handlePayRide}
-                      disabled={isPaying}
-                      className="min-h-[38px] px-3.5 rounded-xl bg-[#111111] text-[#FFD400] text-xs font-bold disabled:opacity-50"
-                    >
-                      {isPaying ? 'Paying...' : `Pay (${paymentDisplay || 'CASH'})`}
-                    </button>
-                  )}
+            {/* Share Trip & SOS during active ride */}
+            {['SEARCHING', 'ASSIGNED', 'ARRIVING', 'IN_PROGRESS'].includes(status) && (
+              <div className="space-y-2">
+                <div className="flex flex-wrap gap-2">
+                  <button
+                    type="button"
+                    onClick={handleShareTrip}
+                    className="flex-1 min-h-[42px] rounded-xl border border-neutral-300 px-3 text-xs font-semibold text-[#111111] hover:bg-neutral-50"
+                  >
+                    Share Trip
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleTriggerSos}
+                    className="min-h-[42px] rounded-xl bg-red-600 px-4 text-xs font-bold text-white hover:bg-red-700"
+                  >
+                    SOS
+                  </button>
                 </div>
-
-                <form onSubmit={handleRateRide} className="border-t border-neutral-200 pt-3 space-y-2">
-                  <div className="flex items-center justify-between">
-                    <label htmlFor="ride-rating-select" className="text-xs font-semibold">
-                      Rate your captain
-                    </label>
-                    <select
-                      id="ride-rating-select"
-                      value={ratingValue}
-                      onChange={(e) => setRatingValue(Number(e.target.value))}
-                      className="text-xs border border-neutral-300 rounded-lg px-2 py-1 bg-white"
-                    >
-                      {[5, 4, 3, 2, 1].map((n) => (
-                        <option key={n} value={n}>{n} ★</option>
-                      ))}
-                    </select>
-                  </div>
-                  <div className="flex gap-2">
-                    <input
-                      type="text"
-                      value={ratingComment}
-                      onChange={(e) => setRatingComment(e.target.value)}
-                      placeholder="Optional feedback"
-                      className="flex-1 text-xs border border-neutral-300 rounded-xl px-3 py-2 bg-white"
-                    />
-                    <button
-                      type="submit"
-                      disabled={isSubmittingRating}
-                      className="px-3.5 py-2 rounded-xl bg-[#FFD400] text-[#111111] text-xs font-bold disabled:opacity-50"
-                    >
-                      {isSubmittingRating ? 'Saving...' : 'Submit'}
-                    </button>
-                  </div>
-                  {ratingMessage && <p className="text-xs font-medium text-[#111111]">{ratingMessage}</p>}
-                </form>
+                {shareUrl && (
+                  <p className="rounded-lg bg-blue-50 p-2 text-xs text-blue-800 break-all">
+                    Shareable Read-Only Link: <a href={shareUrl} className="underline">{shareUrl}</a>
+                  </p>
+                )}
+                {sosNotice && (
+                  <p className="rounded-lg bg-red-50 p-2 text-xs font-medium text-red-700">
+                    {sosNotice}
+                  </p>
+                )}
               </div>
             )}
 

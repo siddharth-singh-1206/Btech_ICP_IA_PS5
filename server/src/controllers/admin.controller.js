@@ -1,10 +1,11 @@
 import Captain from '../models/Captain.js';
 import Ride from '../models/Ride.js';
 import AdminSettings from '../models/AdminSettings.js';
-import { env } from '../config/env.js';
+import Ride from '../models/Ride.js';
+import User from '../models/User.js';
 import { AppError, sendSuccess } from '../middlewares/error.middleware.js';
 import { isDbConnected } from '../config/db.js';
-import { getLocalUserById, readLocalDb, writeLocalDb } from '../config/localDb.js';
+import { creditWallet, runWithOptionalTransaction } from '../services/wallet.service.js';
 
 const settingFields = [
   'baseFare',
@@ -215,34 +216,15 @@ export async function getLive(req, res) {
     throw new AppError(400, 'VALIDATION_ERROR', 'Invalid captain status filter');
   }
 
-  if (!isDbConnected()) {
-    const db = readLocalDb();
-    let list = db.captains;
-    if (statusQuery === 'ONLINE') list = list.filter((c) => c.isOnline && c.approvalStatus === 'APPROVED' && !c.isBlocked);
-    if (statusQuery === 'OFFLINE') list = list.filter((c) => !c.isOnline && !c.activeRideId);
-    if (statusQuery === 'ON_TRIP') list = list.filter((c) => Boolean(c.activeRideId));
-    const activeRides = db.rides
-      .filter((r) => ['SEARCHING', 'ASSIGNED', 'ARRIVING', 'IN_PROGRESS'].includes(r.status))
-      .map((r) => ({ ...r, id: String(r._id) }));
-    return sendSuccess(
-      res,
-      {
-        captains: list.map(captainView),
-        rides: activeRides,
-        rideDataAvailable: true,
-      },
-      'Live operations data (local DB)'
-    );
-  }
-
-  const [captains, activeRides] = await Promise.all([
+  const [captains, rides] = await Promise.all([
     Captain.find(captainQuery)
       .populate('userId', 'name email phone')
       .select('-drivingLicence')
       .lean(),
     Ride.find({ status: { $in: ['SEARCHING', 'ASSIGNED', 'ARRIVING', 'IN_PROGRESS'] } })
-      .sort({ updatedAt: -1 })
-      .limit(50)
+      .select('riderId captainId pickup drop status fare estimatedFare surgeMultiplier createdAt assignedAt')
+      .sort({ createdAt: -1 })
+      .limit(100)
       .lean(),
   ]);
 
@@ -250,78 +232,59 @@ export async function getLive(req, res) {
     res,
     {
       captains: captains.map(captainView),
-      rides: activeRides.map((r) => ({ ...r, id: String(r._id) })),
+      rides: rides.map((r) => ({ ...r, id: String(r._id) })),
       rideDataAvailable: true,
     },
-    'Live operations data'
+    'Live captain locations and active rides'
   );
 }
 
 export async function getStats(_req, res) {
   requireDatabase();
-  if (!isDbConnected()) {
-    const db = readLocalDb();
-    const totalCaptains = db.captains.length;
-    const approvedCaptains = db.captains.filter((c) => c.approvalStatus === 'APPROVED' && !c.isBlocked).length;
-    const pendingCaptains = db.captains.filter((c) => c.approvalStatus === 'PENDING').length;
-    const onlineCaptains = db.captains.filter((c) => c.approvalStatus === 'APPROVED' && !c.isBlocked && c.isOnline).length;
-    const activeRides = db.rides.filter((r) => ['SEARCHING', 'ASSIGNED', 'ARRIVING', 'IN_PROGRESS'].includes(r.status)).length;
-    const cancellations = db.rides.filter((r) => r.status === 'CANCELLED').length;
-    const matched = db.rides.filter((r) => r.assignedAt && r.createdAt);
-    const averageMatchTime = matched.length
-      ? Math.round(matched.reduce((sum, r) => sum + (new Date(r.assignedAt) - new Date(r.createdAt)) / 1000, 0) / matched.length)
-      : null;
+  const [
+    totalRiders,
+    totalCaptains,
+    approvedCaptains,
+    pendingCaptains,
+    onlineCaptains,
+    activeRides,
+    completedRides,
+    cancelledRides,
+    assignedRides,
+  ] = await Promise.all([
+    User.countDocuments({ role: 'RIDER' }),
+    Captain.countDocuments(),
+    Captain.countDocuments({ approvalStatus: 'APPROVED', isBlocked: false }),
+    Captain.countDocuments({ approvalStatus: 'PENDING' }),
+    Captain.countDocuments({ approvalStatus: 'APPROVED', isBlocked: false, isOnline: true }),
+    Ride.countDocuments({ status: { $in: ['SEARCHING', 'ASSIGNED', 'ARRIVING', 'IN_PROGRESS'] } }),
+    Ride.countDocuments({ status: 'COMPLETED' }),
+    Ride.countDocuments({ status: 'CANCELLED' }),
+    Ride.find({ assignedAt: { $ne: null } }).select('createdAt assignedAt').limit(200).lean(),
+  ]);
 
-    return sendSuccess(
-      res,
-      {
-        totalCaptains,
-        approvedCaptains,
-        pendingCaptains,
-        activeRides,
-        onlineCaptains,
-        averageMatchTime,
-        cancellations,
-        unavailableMetrics: [],
-      },
-      'Platform statistics (local DB)'
-    );
+  let averageMatchTime = 0;
+  if (assignedRides.length > 0) {
+    const totalSec = assignedRides.reduce((sum, r) => {
+      const diff = (new Date(r.assignedAt).getTime() - new Date(r.createdAt).getTime()) / 1000;
+      return sum + Math.max(0, diff);
+    }, 0);
+    averageMatchTime = Number((totalSec / assignedRides.length).toFixed(1));
   }
-  const [totalCaptains, approvedCaptains, pendingCaptains, onlineCaptains, activeRides, cancellations, matchAgg] =
-    await Promise.all([
-      Captain.countDocuments(),
-      Captain.countDocuments({ approvalStatus: 'APPROVED', isBlocked: false }),
-      Captain.countDocuments({ approvalStatus: 'PENDING' }),
-      Captain.countDocuments({ approvalStatus: 'APPROVED', isBlocked: false, isOnline: true }),
-      Ride.countDocuments({ status: { $in: ['SEARCHING', 'ASSIGNED', 'ARRIVING', 'IN_PROGRESS'] } }),
-      Ride.countDocuments({ status: 'CANCELLED' }),
-      Ride.aggregate([
-        { $match: { assignedAt: { $ne: null }, createdAt: { $ne: null } } },
-        {
-          $project: {
-            matchSec: { $divide: [{ $subtract: ['$assignedAt', '$createdAt'] }, 1000] },
-          },
-        },
-        { $group: { _id: null, avgSec: { $avg: '$matchSec' } } },
-      ]),
-    ]);
-
-  const averageMatchTime =
-    matchAgg.length > 0 && Number.isFinite(matchAgg[0].avgSec)
-      ? Math.round(matchAgg[0].avgSec)
-      : null;
 
   return sendSuccess(
     res,
     {
+      totalRiders,
       totalCaptains,
       approvedCaptains,
       pendingCaptains,
-      activeRides,
       onlineCaptains,
+      activeRides,
+      completedRides,
+      cancelledRides,
+      cancellations: cancelledRides,
       averageMatchTime,
-      cancellations,
-      unavailableMetrics: [],
     },
     'Platform statistics'
   );
@@ -377,4 +340,103 @@ export async function updateSettings(req, res) {
     { new: true, upsert: true, runValidators: true, setDefaultsOnInsert: true }
   );
   return sendSuccess(res, { settings }, 'Pricing settings updated');
+}
+
+export async function listSosIncidents(_req, res) {
+  requireDatabase();
+  const rides = await Ride.find({ 'sosIncidents.0': { $exists: true } })
+    .select('riderId captainId pickup drop status sosIncidents')
+    .sort({ updatedAt: -1 })
+    .limit(50)
+    .lean();
+
+  const incidents = rides.flatMap((r) =>
+    (r.sosIncidents || []).map((inc) => ({
+      rideId: String(r._id),
+      rideStatus: r.status,
+      pickup: r.pickup,
+      drop: r.drop,
+      ...inc,
+    }))
+  );
+  return sendSuccess(res, { incidents }, 'SOS incidents retrieved');
+}
+
+export async function listDisputes(_req, res) {
+  requireDatabase();
+  const rides = await Ride.find({ 'dispute.status': { $in: ['OPEN', 'RESOLVED_REFUNDED', 'RESOLVED_REJECTED'] } })
+    .populate('riderId', 'name email phone')
+    .select('riderId captainId pickup drop fare finalFare paymentStatus dispute completedAt')
+    .sort({ 'dispute.reportedAt': -1 })
+    .limit(50)
+    .lean();
+
+  return sendSuccess(
+    res,
+    { disputes: rides.map((r) => ({ rideId: String(r._id), ...r })) },
+    'Ride disputes retrieved'
+  );
+}
+
+export async function refundDispute(req, res) {
+  requireDatabase();
+  const { rideId } = req.params;
+  const ride = await Ride.findById(rideId);
+  if (!ride) throw new AppError(404, 'NOT_FOUND', 'Ride not found');
+  if (!ride.dispute || ride.dispute.status !== 'OPEN') {
+    throw new AppError(409, 'REFUND_NOT_ELIGIBLE', `Dispute is ${ride.dispute?.status || 'NONE'}, cannot refund`);
+  }
+  if (ride.paymentStatus === 'REFUNDED') {
+    throw new AppError(409, 'ALREADY_REFUNDED', 'This ride has already been refunded');
+  }
+
+  const refundAmount = Number(req.body?.amount ?? ride.finalFare ?? ride.fare ?? 0);
+  if (!Number.isFinite(refundAmount) || refundAmount <= 0) {
+    throw new AppError(400, 'VALIDATION_ERROR', 'Refund amount must be positive');
+  }
+
+  const now = new Date();
+  const result = await runWithOptionalTransaction(async (session) => {
+    const opts = session ? { new: true, session } : { new: true };
+    const updatedRide = await Ride.findOneAndUpdate(
+      { _id: rideId, 'dispute.status': 'OPEN', paymentStatus: { $ne: 'REFUNDED' } },
+      {
+        $set: {
+          paymentStatus: 'REFUNDED',
+          'dispute.status': 'RESOLVED_REFUNDED',
+          'dispute.resolvedAt': now,
+          'dispute.resolvedBy': req.user._id,
+          'dispute.refundAmount': refundAmount,
+        },
+      },
+      opts
+    );
+
+    if (!updatedRide) {
+      throw new AppError(409, 'ALREADY_REFUNDED', 'Dispute was already resolved or refunded');
+    }
+
+    const credit = await creditWallet({
+      userId: updatedRide.riderId,
+      role: 'RIDER',
+      amount: refundAmount,
+      type: 'REFUND',
+      paymentMethod: 'WALLET',
+      description: `Admin dispute refund for ride ${rideId}`,
+      idempotencyKey: `refund_${rideId}`,
+      rideId: updatedRide._id,
+      riderId: updatedRide.riderId,
+      session,
+    });
+
+    await Ride.updateOne(
+      { _id: rideId },
+      { $set: { 'dispute.refundTransactionId': credit.transaction._id } },
+      session ? { session } : {}
+    );
+
+    return { ride: updatedRide, transaction: credit.transaction };
+  });
+
+  return sendSuccess(res, result, 'Dispute refunded to rider wallet');
 }

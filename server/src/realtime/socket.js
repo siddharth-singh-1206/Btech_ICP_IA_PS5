@@ -8,10 +8,14 @@ import {
   acceptOffer,
   declineOffer,
   getMockCaptainByUserId,
+  getMockRide,
+  resolvePendingOfferIdForCaptain,
   setRealtimeEmitter,
   updateCaptainLocation,
   upsertMockCaptain,
 } from '../services/dispatch.service.js';
+import { setRideRealtimeEmitter } from '../services/ride.service.js';
+import Ride from '../models/Ride.js';
 import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
@@ -53,10 +57,15 @@ export function initSocketServer(httpServer) {
     },
   });
 
-  // Wire dispatch service emitter -> Socket.io rooms
-  setRealtimeEmitter((room, event, payload) => {
+  // Wire dispatch service & ride service emitters -> Socket.io rooms
+  const emitToRoom = (room, event, payload) => {
     io.to(room).emit(event, payload);
-  });
+  };
+  setRealtimeEmitter(emitToRoom);
+  setRideRealtimeEmitter(emitToRoom);
+
+  // Throttle ride:location updates to Rider (~2 seconds)
+  const lastRideLocationEmit = new Map();
 
   // JWT Socket Authentication Middleware
   io.use(async (socket, next) => {
@@ -116,6 +125,37 @@ export function initSocketServer(httpServer) {
         const { lat, lng, heading = 0, speed = 0 } = payload;
         const updated = await updateCaptainLocation(socket.user._id, { lat, lng, heading, speed });
 
+        // Forward live captain position to Rider on active ride (throttled to ~2s)
+        if (updated?.activeRideId) {
+          const activeRideId = String(updated.activeRideId);
+          const nowMs = Date.now();
+          const lastSent = lastRideLocationEmit.get(activeRideId) || 0;
+          if (nowMs - lastSent >= 2000) {
+            lastRideLocationEmit.set(activeRideId, nowMs);
+            let riderId = null;
+            if (isDbConnected()) {
+              const activeRide = await Ride.findById(activeRideId).select('riderId status').lean();
+              if (activeRide && ['ASSIGNED', 'ARRIVING', 'IN_PROGRESS'].includes(activeRide.status)) {
+                riderId = String(activeRide.riderId);
+              }
+            } else {
+              const mockRide = getMockRide(activeRideId);
+              if (mockRide) riderId = String(mockRide.riderId);
+            }
+            if (riderId) {
+              io.to(`user:${riderId}`).emit('ride:location', {
+                rideId: activeRideId,
+                captainId: String(updated._id),
+                lat,
+                lng,
+                heading,
+                speed,
+                updatedAt: new Date(nowMs).toISOString(),
+              });
+            }
+          }
+        }
+
         io.to('admin:live').emit('admin:live', {
           type: 'CAPTAIN_LOCATION',
           timestamp: new Date().toISOString(),
@@ -167,7 +207,11 @@ export function initSocketServer(httpServer) {
         if (role !== 'CAPTAIN') {
           throw new Error('FORBIDDEN: Only captains can accept offers');
         }
-        const result = await acceptOffer(payload.offerId, socket.user._id);
+        const offerId = payload.offerId || (await resolvePendingOfferIdForCaptain(socket.user._id, payload.rideId));
+        if (!offerId) {
+          throw new Error('Offer not found or expired');
+        }
+        const result = await acceptOffer(offerId, socket.user._id);
         if (typeof ack === 'function') ack({ success: true, data: result });
       } catch (err) {
         if (typeof ack === 'function') {
@@ -185,7 +229,11 @@ export function initSocketServer(httpServer) {
         if (role !== 'CAPTAIN') {
           throw new Error('FORBIDDEN: Only captains can decline offers');
         }
-        const result = await declineOffer(payload.offerId, socket.user._id);
+        const offerId = payload.offerId || (await resolvePendingOfferIdForCaptain(socket.user._id, payload.rideId));
+        if (!offerId) {
+          throw new Error('Offer not found or expired');
+        }
+        const result = await declineOffer(offerId, socket.user._id);
         if (typeof ack === 'function') ack({ success: true, data: result });
       } catch (err) {
         if (typeof ack === 'function') {

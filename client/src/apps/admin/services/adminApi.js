@@ -22,4 +22,9 @@ export const adminApi = {
   ),
   settings: () => data(api.get('/admin/settings')),
   updateSettings: (settings) => data(api.patch('/admin/settings', settings)),
+  sosIncidents: () => data(api.get('/admin/sos')),
+  disputes: () => data(api.get('/admin/disputes')),
+  refundDispute: (rideId, amount) => data(
+    api.post(`/admin/disputes/${encodeURIComponent(rideId)}/refund`, amount ? { amount } : {})
+  ),
 };
