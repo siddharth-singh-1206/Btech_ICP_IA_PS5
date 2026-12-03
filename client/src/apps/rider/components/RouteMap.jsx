@@ -1,6 +1,6 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import CaptainMarker from './CaptainMarker.jsx';
-import { getBoundsFromPoints, normalizePoint } from '../../../map/MapUtils.js';
+import { getBoundsFromPoints, isUsablePoint, normalizePoint } from '../../../map/MapUtils.js';
 
 const DEFAULT_CENTER = { lat: 12.9716, lng: 77.5946 }; // Bengaluru fallback center
 const DEFAULT_ZOOM = 14;
@@ -90,7 +90,10 @@ export default function RouteMap({
 
   const pickupPoint = useMemo(() => normalizePoint(pickup), [pickup]);
   const dropPoint = useMemo(() => normalizePoint(drop), [drop]);
-  const captainPoint = useMemo(() => normalizePoint(captain), [captain]);
+  const captainPoint = useMemo(
+    () => (isUsablePoint(captain) ? normalizePoint(captain) : null),
+    [captain]
+  );
 
   const validRoutePath = useMemo(() => {
     if (!Array.isArray(routeGeometry)) return [];
@@ -230,7 +233,45 @@ export default function RouteMap({
     }
   }, [mapInstance, dropPoint]);
 
-  // Sync Route Polyline & Fit Bounds
+  const fitMapToContent = useCallback(
+    (includeCaptain = false) => {
+      const gmaps = window.google?.maps;
+      if (!mapInstance || !gmaps) return;
+
+      const pointsToFit = [];
+      if (validRoutePath.length >= 2) {
+        for (const pt of validRoutePath) {
+          pointsToFit.push({ latitude: pt.lat, longitude: pt.lng });
+        }
+      } else {
+        if (pickupPoint) pointsToFit.push(pickupPoint);
+        if (dropPoint) pointsToFit.push(dropPoint);
+      }
+      if (includeCaptain && captainPoint) {
+        pointsToFit.push(captainPoint);
+      }
+
+      if (pointsToFit.length >= 2) {
+        const boundsTuple = getBoundsFromPoints(pointsToFit);
+        if (boundsTuple) {
+          const [[minLat, minLng], [maxLat, maxLng]] = boundsTuple;
+          const bounds = new gmaps.LatLngBounds(
+            { lat: minLat, lng: minLng },
+            { lat: maxLat, lng: maxLng }
+          );
+          mapInstance.fitBounds(bounds, 48);
+        }
+      } else if (pointsToFit.length === 1) {
+        mapInstance.panTo({ lat: pointsToFit[0].latitude, lng: pointsToFit[0].longitude });
+        if ((mapInstance.getZoom() || 0) < 15) {
+          mapInstance.setZoom(15);
+        }
+      }
+    },
+    [mapInstance, validRoutePath, pickupPoint, dropPoint, captainPoint]
+  );
+
+  // Sync Route Polyline & Fit Bounds (without snapping on every captain GPS tick)
   useEffect(() => {
     const gmaps = window.google?.maps;
     if (!mapInstance || !gmaps) return;
@@ -250,34 +291,9 @@ export default function RouteMap({
       });
     }
 
-    const pointsToFit = [];
-    if (validRoutePath.length >= 2) {
-      for (const pt of validRoutePath) {
-        pointsToFit.push({ latitude: pt.lat, longitude: pt.lng });
-      }
-    } else {
-      if (pickupPoint) pointsToFit.push(pickupPoint);
-      if (dropPoint) pointsToFit.push(dropPoint);
-      if (captainPoint) pointsToFit.push(captainPoint);
-    }
-
-    if (pointsToFit.length >= 2) {
-      const boundsTuple = getBoundsFromPoints(pointsToFit);
-      if (boundsTuple) {
-        const [[minLat, minLng], [maxLat, maxLng]] = boundsTuple;
-        const bounds = new gmaps.LatLngBounds(
-          { lat: minLat, lng: minLng },
-          { lat: maxLat, lng: maxLng }
-        );
-        mapInstance.fitBounds(bounds, 48);
-      }
-    } else if (pointsToFit.length === 1) {
-      mapInstance.panTo({ lat: pointsToFit[0].latitude, lng: pointsToFit[0].longitude });
-      if ((mapInstance.getZoom() || 0) < 15) {
-        mapInstance.setZoom(15);
-      }
-    }
-  }, [mapInstance, validRoutePath, isFallbackRoute, pickupPoint, dropPoint, captainPoint]);
+    fitMapToContent(false);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [mapInstance, validRoutePath, isFallbackRoute, pickupPoint, dropPoint]);
 
   // Cleanup on unmount
   useEffect(() => {
@@ -299,9 +315,21 @@ export default function RouteMap({
     );
   }
 
+  const hasAnyMarkers = Boolean(pickupPoint || dropPoint || captainPoint);
+
   return (
     <div className={`relative w-full h-full min-h-[280px] overflow-hidden ${className}`}>
       <div ref={containerRef} className="w-full h-full min-h-[280px]" />
+      {mapInstance && hasAnyMarkers && (
+        <button
+          type="button"
+          onClick={() => fitMapToContent(true)}
+          aria-label="Recenter map to route"
+          className="absolute top-3 right-3 z-10 min-h-[38px] px-3 rounded-full bg-[#FFFFFF] text-[#111111] border border-neutral-300 shadow-md text-xs font-semibold hover:bg-neutral-50 active:scale-[0.98] transition"
+        >
+          ⌖ Recenter
+        </button>
+      )}
       {mapInstance && captainPoint && (
         <CaptainMarker
           map={mapInstance}
@@ -311,6 +339,7 @@ export default function RouteMap({
           vehicleModel={captain?.vehicleModel}
           vehicleNumber={captain?.vehicleNumber}
           heading={captain?.heading}
+          isStale={Boolean(captain?.isStale)}
         />
       )}
     </div>
