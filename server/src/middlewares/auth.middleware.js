@@ -39,8 +39,10 @@ export async function authenticate(req, res, next) {
       }
 
       req.user = user;
-    } else {
+    } else if (env.nodeEnv !== 'production') {
       req.user = { _id: decoded.sub, role: decoded.role, email: decoded.email, isActive: true };
+    } else {
+      return next(new AppError(503, 'DB_UNAVAILABLE', 'Database connection is unavailable'));
     }
     next();
   } catch (err) {
@@ -71,9 +73,15 @@ export function createAuthRouter() {
 
   router.post('/register', async (req, res, next) => {
     try {
+      if (!isDbConnected()) {
+        throw new AppError(503, 'DB_UNAVAILABLE', 'Database connection is required for registration');
+      }
       const { name, email, phone, password, role = 'RIDER' } = req.body || {};
       if (!name || !email || !phone || !password) {
         throw new AppError(400, 'VALIDATION_ERROR', 'name, email, phone, and password are required');
+      }
+      if (typeof password !== 'string' || password.length < 6) {
+        throw new AppError(400, 'VALIDATION_ERROR', 'password must be at least 6 characters');
       }
       if (!USER_ROLES.includes(role) || role === 'ADMIN') {
         throw new AppError(400, 'VALIDATION_ERROR', 'role must be RIDER or CAPTAIN');
@@ -91,6 +99,9 @@ export function createAuthRouter() {
 
   router.post('/login', async (req, res, next) => {
     try {
+      if (!isDbConnected()) {
+        throw new AppError(503, 'DB_UNAVAILABLE', 'Database connection is required for login');
+      }
       const { email, password } = req.body || {};
       if (!email || !password) {
         throw new AppError(400, 'VALIDATION_ERROR', 'email and password are required');
