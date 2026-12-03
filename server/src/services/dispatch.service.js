@@ -13,6 +13,8 @@ const __dirname = path.dirname(__filename);
 
 // Active server-side offer expiration timers keyed by rideId
 const activeTimers = new Map();
+// Overall 3-minute dispatch deadline timers keyed by rideId
+const dispatchDeadlineTimers = new Map();
 // Per-ride lock to prevent concurrent startDispatch calls creating duplicate offers
 const dispatchingRides = new Set();
 
@@ -185,6 +187,7 @@ async function fetchEligibleCaptains() {
   if (CaptainModel && isDbConnected()) {
     return CaptainModel.find({
       approvalStatus: 'APPROVED',
+      isBlocked: { $ne: true },
       isOnline: true,
       isAvailable: true,
       activeRideId: null,
@@ -195,6 +198,7 @@ async function fetchEligibleCaptains() {
   return Array.from(mockStore.captains.values()).filter(
     (c) =>
       c.approvalStatus === 'APPROVED' &&
+      c.isBlocked !== true &&
       c.isOnline === true &&
       c.isAvailable === true &&
       c.activeRideId === null &&
@@ -256,9 +260,19 @@ function clearRideTimer(rideId) {
   }
 }
 
+function clearDispatchDeadlineTimer(rideId) {
+  const key = String(rideId);
+  const timer = dispatchDeadlineTimers.get(key);
+  if (timer) {
+    clearTimeout(timer);
+    dispatchDeadlineTimers.delete(key);
+  }
+}
+
 async function markRideNoCaptain(ride) {
   const rideId = String(ride._id);
   clearRideTimer(rideId);
+  clearDispatchDeadlineTimer(rideId);
 
   const { RideModel } = await resolveExternalModels();
   if (RideModel && isDbConnected()) {
@@ -458,6 +472,36 @@ export async function startDispatch(rideId) {
       data: { rideId: String(ride._id), pickup: ride.pickup },
     });
 
+    // Enforce 3-minute overall dispatch deadline
+    if (!dispatchDeadlineTimers.has(key)) {
+      const deadlineTimer = setTimeout(async () => {
+        dispatchDeadlineTimers.delete(key);
+        try {
+          const latestRide = await fetchRideById(rideId);
+          if (latestRide && latestRide.status === 'SEARCHING') {
+            const { RideModel } = await resolveExternalModels();
+            if (RideModel && isDbConnected()) {
+              await Offer.updateMany(
+                { rideId, status: 'PENDING' },
+                { $set: { status: 'EXPIRED', respondedAt: new Date() } }
+              );
+            } else {
+              for (const o of mockStore.offers.values()) {
+                if (String(o.rideId) === key && o.status === 'PENDING') {
+                  o.status = 'EXPIRED';
+                  o.respondedAt = new Date();
+                }
+              }
+            }
+            await markRideNoCaptain(latestRide);
+          }
+        } catch (err) {
+          console.error('[Dispatch] Overall deadline handler error:', err);
+        }
+      }, env.dispatchMaxDurationMs);
+      dispatchDeadlineTimers.set(key, deadlineTimer);
+    }
+
     return await dispatchNextCaptain(rideId, 0);
   } finally {
     dispatchingRides.delete(key);
@@ -551,6 +595,7 @@ export async function acceptOffer(offerId, captainUserId) {
     ride.assignedAt = now;
 
     clearRideTimer(ride._id);
+    clearDispatchDeadlineTimer(ride._id);
     const eta = estimateEtaMinutes(offer.distanceToPickupKm);
 
     emitEvent(`user:${ride.riderId}`, 'ride:update', {
@@ -609,6 +654,7 @@ export async function acceptOffer(offerId, captainUserId) {
       {
         _id: captainId,
         approvalStatus: 'APPROVED',
+        isBlocked: { $ne: true },
         isOnline: true,
         isAvailable: true,
         activeRideId: null,
@@ -660,6 +706,7 @@ export async function acceptOffer(offerId, captainUserId) {
 
   const { acceptedOffer, lockedCaptain, assignedRide } = result;
   clearRideTimer(assignedRide._id);
+  clearDispatchDeadlineTimer(assignedRide._id);
 
   const eta = estimateEtaMinutes(acceptedOffer.distanceToPickupKm);
 
@@ -763,4 +810,81 @@ export async function getDispatchStatus(rideId) {
     captainId: ride.captainId ? String(ride.captainId) : null,
     offers,
   };
+}
+
+/**
+ * Resolves the active PENDING offerId for a captain + ride when socket clients emit { rideId } without offerId.
+ */
+export async function resolvePendingOfferIdForCaptain(captainUserId, rideId) {
+  const { RideModel, CaptainModel } = await resolveExternalModels();
+  const now = new Date();
+  let captainDoc = null;
+  if (CaptainModel && isDbConnected()) {
+    captainDoc = await CaptainModel.findOne({ userId: captainUserId }).select('_id').lean();
+  } else {
+    captainDoc = getMockCaptainByUserId(captainUserId);
+  }
+  if (!captainDoc) return null;
+
+  const captainId = String(captainDoc._id);
+  if (RideModel && isDbConnected()) {
+    const offer = await Offer.findOne({
+      captainId,
+      ...(rideId ? { rideId } : {}),
+      status: 'PENDING',
+      expiresAt: { $gt: now },
+    })
+      .select('_id')
+      .lean();
+    return offer ? String(offer._id) : null;
+  }
+
+  for (const offer of mockStore.offers.values()) {
+    if (
+      String(offer.captainId) === captainId &&
+      (!rideId || String(offer.rideId) === String(rideId)) &&
+      offer.status === 'PENDING' &&
+      new Date(offer.expiresAt) > now
+    ) {
+      return String(offer._id);
+    }
+  }
+  return null;
+}
+
+/**
+ * When a captain goes offline while an offer is PENDING, expire it immediately and advance dispatch.
+ */
+export async function handleCaptainWentOffline(captainId) {
+  const { RideModel } = await resolveExternalModels();
+  const now = new Date();
+  const affectedRideIds = [];
+
+  if (RideModel && isDbConnected()) {
+    const pendingOffers = await Offer.find({ captainId, status: 'PENDING' }).lean();
+    for (const o of pendingOffers) {
+      const updated = await Offer.findOneAndUpdate(
+        { _id: o._id, status: 'PENDING' },
+        { $set: { status: 'EXPIRED', respondedAt: now } },
+        { new: true }
+      );
+      if (updated) {
+        clearRideTimer(updated.rideId);
+        affectedRideIds.push(String(updated.rideId));
+      }
+    }
+  } else {
+    for (const o of mockStore.offers.values()) {
+      if (String(o.captainId) === String(captainId) && o.status === 'PENDING') {
+        o.status = 'EXPIRED';
+        o.respondedAt = now;
+        clearRideTimer(o.rideId);
+        affectedRideIds.push(String(o.rideId));
+      }
+    }
+  }
+
+  for (const rideId of affectedRideIds) {
+    await dispatchNextCaptain(rideId, 0);
+  }
 }

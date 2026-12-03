@@ -1,5 +1,7 @@
 import Captain from '../models/Captain.js';
 import AdminSettings from '../models/AdminSettings.js';
+import Ride from '../models/Ride.js';
+import User from '../models/User.js';
 import { AppError, sendSuccess } from '../middlewares/error.middleware.js';
 import { isDbConnected } from '../config/db.js';
 
@@ -123,43 +125,77 @@ export async function getLive(req, res) {
     throw new AppError(400, 'VALIDATION_ERROR', 'Invalid captain status filter');
   }
 
-  const captains = await Captain.find(captainQuery)
-    .populate('userId', 'name email phone')
-    .select('-drivingLicence')
-    .lean();
+  const [captains, rides] = await Promise.all([
+    Captain.find(captainQuery)
+      .populate('userId', 'name email phone')
+      .select('-drivingLicence')
+      .lean(),
+    Ride.find({ status: { $in: ['SEARCHING', 'ASSIGNED', 'ARRIVING', 'IN_PROGRESS'] } })
+      .select('riderId captainId pickup drop status fare estimatedFare surgeMultiplier createdAt assignedAt')
+      .sort({ createdAt: -1 })
+      .limit(100)
+      .lean(),
+  ]);
+
   return sendSuccess(
     res,
     {
       captains: captains.map(captainView),
-      rides: null,
-      rideDataAvailable: false,
-      unavailableReason: 'Ride monitoring data is not available until Person 2 provides the ride API/model.',
+      rides: rides.map((r) => ({ ...r, id: String(r._id) })),
+      rideDataAvailable: true,
     },
-    'Live captain locations'
+    'Live captain locations and active rides'
   );
 }
 
 export async function getStats(_req, res) {
   requireDatabase();
-  const [totalCaptains, approvedCaptains, pendingCaptains, onlineCaptains] = await Promise.all([
+  const [
+    totalRiders,
+    totalCaptains,
+    approvedCaptains,
+    pendingCaptains,
+    onlineCaptains,
+    activeRides,
+    completedRides,
+    cancelledRides,
+    assignedRides,
+  ] = await Promise.all([
+    User.countDocuments({ role: 'RIDER' }),
     Captain.countDocuments(),
     Captain.countDocuments({ approvalStatus: 'APPROVED', isBlocked: false }),
     Captain.countDocuments({ approvalStatus: 'PENDING' }),
     Captain.countDocuments({ approvalStatus: 'APPROVED', isBlocked: false, isOnline: true }),
+    Ride.countDocuments({ status: { $in: ['SEARCHING', 'ASSIGNED', 'ARRIVING', 'IN_PROGRESS'] } }),
+    Ride.countDocuments({ status: 'COMPLETED' }),
+    Ride.countDocuments({ status: 'CANCELLED' }),
+    Ride.find({ assignedAt: { $ne: null } }).select('createdAt assignedAt').limit(200).lean(),
   ]);
+
+  let averageMatchTime = 0;
+  if (assignedRides.length > 0) {
+    const totalSec = assignedRides.reduce((sum, r) => {
+      const diff = (new Date(r.assignedAt).getTime() - new Date(r.createdAt).getTime()) / 1000;
+      return sum + Math.max(0, diff);
+    }, 0);
+    averageMatchTime = Number((totalSec / assignedRides.length).toFixed(1));
+  }
+
   return sendSuccess(
     res,
     {
+      totalRiders,
       totalCaptains,
       approvedCaptains,
       pendingCaptains,
-      activeRides: null,
       onlineCaptains,
-      averageMatchTime: null,
-      cancellations: null,
-      unavailableMetrics: ['activeRides', 'averageMatchTime', 'cancellations'],
+      activeRides,
+      completedRides,
+      cancelledRides,
+      cancellations: cancelledRides,
+      averageMatchTime,
     },
-    'Captain statistics; ride statistics are unavailable'
+    'Platform statistics'
   );
 }
 

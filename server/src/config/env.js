@@ -26,6 +26,7 @@ export const env = {
   jwtExpiresIn: process.env.JWT_EXPIRES_IN || '7d',
   clientUrl: process.env.CLIENT_URL || 'http://localhost:5173',
   dispatchOfferTtlMs: Number(process.env.DISPATCH_OFFER_TTL_MS) || 15000,
+  dispatchMaxDurationMs: Number(process.env.DISPATCH_MAX_DURATION_MS) || 180000,
   dispatchRadiiKm: parseRadii(process.env.DISPATCH_RADII_KM),
-  captainStaleMs: Number(process.env.CAPTAIN_STALE_MS) || 60000,
+  captainStaleMs: Number(process.env.CAPTAIN_STALE_MS) || 30000,
 };

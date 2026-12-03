@@ -2,6 +2,7 @@ import Captain from '../models/Captain.js';
 import { AppError, sendSuccess } from '../middlewares/error.middleware.js';
 import { isDbConnected } from '../config/db.js';
 import { validateOnboarding } from '../validators/captain.validator.js';
+import { handleCaptainWentOffline } from '../services/dispatch.service.js';
 
 function captainView(captain, user = captain.userId) {
   const activeRideId = captain.activeRideId ? String(captain.activeRideId) : null;
@@ -81,6 +82,7 @@ export async function updateAvailability(req, res) {
       { new: true }
     ).populate('userId', 'name email phone');
     if (!captain) throw new AppError(404, 'NOT_FOUND', 'Captain profile not found');
+    await handleCaptainWentOffline(captain._id);
     return sendSuccess(res, { captain: captainView(captain, captain.userId) }, 'Captain is offline');
   }
 

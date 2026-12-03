@@ -1,5 +1,6 @@
 import Estimate from '../models/Estimate.js';
 import Ride from '../models/Ride.js';
+import AdminSettings from '../models/AdminSettings.js';
 import { isDbConnected } from '../config/db.js';
 import { AppError } from '../middlewares/error.middleware.js';
 import { getCaptainModel } from '../utils/captain.utils.js';
@@ -21,23 +22,46 @@ function roundCurrency(value) {
   return Number(Number(value).toFixed(2));
 }
 
-export function calculateCommissionSplit(fareAmount) {
+export async function getEffectivePricingConfig() {
+  if (!isDbConnected()) return PRICING_CONFIG;
+  try {
+    const doc = await AdminSettings.findOne({ key: 'default' }).lean();
+    if (!doc) return PRICING_CONFIG;
+    const commissionRate =
+      typeof doc.captainSharePercentage === 'number'
+        ? Number(((100 - doc.captainSharePercentage) / 100).toFixed(4))
+        : PRICING_CONFIG.commissionRate;
+    return {
+      ...PRICING_CONFIG,
+      baseFare: doc.baseFare ?? PRICING_CONFIG.baseFare,
+      perKmRate: doc.perKmFare ?? PRICING_CONFIG.perKmRate,
+      perMinRate: doc.perMinuteFare ?? PRICING_CONFIG.perMinRate,
+      minFare: doc.minimumFare ?? PRICING_CONFIG.minFare,
+      maxSurgeMultiplier: doc.surgeCap ?? PRICING_CONFIG.maxSurgeMultiplier,
+      commissionRate,
+    };
+  } catch {
+    return PRICING_CONFIG;
+  }
+}
+
+export function calculateCommissionSplit(fareAmount, commissionRate = PRICING_CONFIG.commissionRate) {
   const total = Math.max(0, roundCurrency(fareAmount));
-  const platformCommission = roundCurrency(total * PRICING_CONFIG.commissionRate);
+  const platformCommission = roundCurrency(total * commissionRate);
   const captainShare = roundCurrency(total - platformCommission);
   return {
-    commissionRate: PRICING_CONFIG.commissionRate,
+    commissionRate,
     platformCommission,
     captainShare,
   };
 }
 
-export function clampSurgeMultiplier(surge) {
+export function clampSurgeMultiplier(surge, maxSurge = PRICING_CONFIG.maxSurgeMultiplier) {
   const numeric = Number(surge);
   if (!Number.isFinite(numeric) || numeric < 1) {
     return PRICING_CONFIG.defaultSurgeMultiplier;
   }
-  return Number(Math.min(numeric, PRICING_CONFIG.maxSurgeMultiplier).toFixed(2));
+  return Number(Math.min(numeric, maxSurge).toFixed(2));
 }
 
 /**
@@ -76,7 +100,12 @@ export async function computeBackendSurgeMultiplier() {
   }
 }
 
-export function computeFareFromDistanceAndTime({ distanceKm, durationMin, surgeMultiplier = 1 }) {
+export function computeFareFromDistanceAndTime({
+  distanceKm,
+  durationMin,
+  surgeMultiplier = 1,
+  pricingConfig = PRICING_CONFIG,
+}) {
   if (typeof distanceKm !== 'number' || !Number.isFinite(distanceKm) || distanceKm < 0) {
     throw new AppError(400, 'VALIDATION_ERROR', 'distanceKm must be a non-negative number');
   }
@@ -84,14 +113,14 @@ export function computeFareFromDistanceAndTime({ distanceKm, durationMin, surgeM
     throw new AppError(400, 'VALIDATION_ERROR', 'durationMin must be a positive number');
   }
 
-  const clampedSurge = clampSurgeMultiplier(surgeMultiplier);
-  const baseFare = PRICING_CONFIG.baseFare;
-  const distanceCharge = roundCurrency(distanceKm * PRICING_CONFIG.perKmRate);
-  const timeCharge = roundCurrency(durationMin * PRICING_CONFIG.perMinRate);
+  const clampedSurge = clampSurgeMultiplier(surgeMultiplier, pricingConfig.maxSurgeMultiplier);
+  const baseFare = pricingConfig.baseFare;
+  const distanceCharge = roundCurrency(distanceKm * pricingConfig.perKmRate);
+  const timeCharge = roundCurrency(durationMin * pricingConfig.perMinRate);
   const rawTotal = (baseFare + distanceCharge + timeCharge) * clampedSurge;
-  const minFareApplied = rawTotal < PRICING_CONFIG.minFare;
-  const fare = Math.max(PRICING_CONFIG.minFare, Math.round(rawTotal));
-  const commission = calculateCommissionSplit(fare);
+  const minFareApplied = rawTotal < pricingConfig.minFare;
+  const fare = Math.max(pricingConfig.minFare, Math.round(rawTotal));
+  const commission = calculateCommissionSplit(fare, pricingConfig.commissionRate);
 
   return {
     fare,
@@ -151,15 +180,17 @@ export async function calculateFareMetrics({
     }
   }
 
+  const pricingConfig = await getEffectivePricingConfig();
   const surgeMultiplier =
     surgeOverride !== null && surgeOverride !== undefined
-      ? clampSurgeMultiplier(surgeOverride)
+      ? clampSurgeMultiplier(surgeOverride, pricingConfig.maxSurgeMultiplier)
       : await computeBackendSurgeMultiplier();
 
   const fareData = computeFareFromDistanceAndTime({
     distanceKm,
     durationMin,
     surgeMultiplier,
+    pricingConfig,
   });
 
   return {
