@@ -3,6 +3,40 @@ import { haversineDistanceKm, normalizePoint } from './MapUtils.js';
 
 const OSRM_BASE_URL = 'https://router.project-osrm.org/route/v1/driving';
 const FALLBACK_AVG_SPEED_KMH = 25;
+const ROUTE_TIMEOUT_MS = 8000;
+const ROUTE_CACHE_TTL_MS = 60 * 1000;
+const MAX_ROUTE_CACHE_ENTRIES = 50;
+
+const routeCache = new Map();
+
+function getRouteCacheKey(pickup, destination) {
+  return `${pickup.latitude.toFixed(5)},${pickup.longitude.toFixed(5)}->${destination.latitude.toFixed(5)},${destination.longitude.toFixed(5)}`;
+}
+
+function createTimeoutSignal(externalSignal, timeoutMs = ROUTE_TIMEOUT_MS) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(new DOMException('Routing request timed out', 'TimeoutError')), timeoutMs);
+
+  const onExternalAbort = () => controller.abort(externalSignal?.reason);
+  if (externalSignal) {
+    if (externalSignal.aborted) {
+      clearTimeout(timer);
+      controller.abort(externalSignal.reason);
+    } else {
+      externalSignal.addEventListener('abort', onExternalAbort, { once: true });
+    }
+  }
+
+  return {
+    signal: controller.signal,
+    cleanup: () => {
+      clearTimeout(timer);
+      if (externalSignal) {
+        externalSignal.removeEventListener('abort', onExternalAbort);
+      }
+    },
+  };
+}
 
 /**
  * Computes a clearly labelled approximate fallback route using Haversine distance
@@ -42,6 +76,31 @@ export async function fetchRoute(pickupInput, destinationInput, options = {}) {
 
   const { signal } = options;
 
+  // Short-circuit if pickup and destination are essentially the same point
+  const directDistanceKm = haversineDistanceKm(pickup, destination);
+  if (directDistanceKm !== null && directDistanceKm < 0.02) {
+    return {
+      geometry: [
+        [pickup.latitude, pickup.longitude],
+        [destination.latitude, destination.longitude],
+      ],
+      distanceKm: 0,
+      durationMin: 1,
+      isFallback: false,
+      source: 'direct',
+      warning: null,
+    };
+  }
+
+  const cacheKey = getRouteCacheKey(pickup, destination);
+  const cachedEntry = routeCache.get(cacheKey);
+  if (cachedEntry && Date.now() <= cachedEntry.expiresAt) {
+    return cachedEntry.value;
+  }
+  if (cachedEntry) {
+    routeCache.delete(cacheKey);
+  }
+
   // OSRM URL format: {lng1},{lat1};{lng2},{lat2}
   const coordsPath = `${pickup.longitude},${pickup.latitude};${destination.longitude},${destination.latitude}`;
   const params = new URLSearchParams({
@@ -79,13 +138,19 @@ export async function fetchRoute(pickupInput, destinationInput, options = {}) {
       // Fall through to OSRM / Haversine fallback if /api/map is not mounted yet
     }
 
-    const response = await fetch(`${OSRM_BASE_URL}/${coordsPath}?${params.toString()}`, {
-      method: 'GET',
-      headers: {
-        Accept: 'application/json',
-      },
-      signal,
-    });
+    const { signal: fetchSignal, cleanup } = createTimeoutSignal(signal);
+    let response;
+    try {
+      response = await fetch(`${OSRM_BASE_URL}/${coordsPath}?${params.toString()}`, {
+        method: 'GET',
+        headers: {
+          Accept: 'application/json',
+        },
+        signal: fetchSignal,
+      });
+    } finally {
+      cleanup();
+    }
 
     if (!response.ok) {
       return buildApproximateRouteFallback(
@@ -116,10 +181,12 @@ export async function fetchRoute(pickupInput, destinationInput, options = {}) {
           [destination.latitude, destination.longitude],
         ];
 
-    const distanceKm = Number(((Number(primaryRoute.distance) || 0) / 1000).toFixed(2));
-    const durationMin = Math.max(1, Math.round((Number(primaryRoute.duration) || 0) / 60));
+    const rawDistance = Number(primaryRoute.distance);
+    const rawDuration = Number(primaryRoute.duration);
+    const distanceKm = Number.isFinite(rawDistance) && rawDistance >= 0 ? Number((rawDistance / 1000).toFixed(2)) : 0;
+    const durationMin = Number.isFinite(rawDuration) && rawDuration >= 0 ? Math.max(1, Math.round(rawDuration / 60)) : 1;
 
-    return {
+    const result = {
       geometry,
       distanceKm,
       durationMin,
@@ -127,6 +194,14 @@ export async function fetchRoute(pickupInput, destinationInput, options = {}) {
       source: 'osrm',
       warning: null,
     };
+
+    if (routeCache.size >= MAX_ROUTE_CACHE_ENTRIES) {
+      const oldest = routeCache.keys().next().value;
+      if (oldest !== undefined) routeCache.delete(oldest);
+    }
+    routeCache.set(cacheKey, { value: result, expiresAt: Date.now() + ROUTE_CACHE_TTL_MS });
+
+    return result;
   } catch (err) {
     if (err?.name === 'AbortError') {
       throw err;
