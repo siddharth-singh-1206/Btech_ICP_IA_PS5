@@ -4,7 +4,9 @@ import RouteMap from '../components/RouteMap.jsx';
 import { cancelRide, getRideById } from '../services/rideService.js';
 import { createSocketClient, getAuthToken } from '../../../services/api.js';
 import { fetchRoute } from '../../../map/Routing.js';
-import { isValidPoint, normalizePoint } from '../../../map/MapUtils.js';
+import { formatDurationMin, isValidPoint, normalizePoint } from '../../../map/MapUtils.js';
+
+const LOCATION_STALE_MS = 30 * 1000;
 
 let sharedSocket = null;
 let sharedSocketToken = null;
@@ -67,8 +69,10 @@ export default function ActiveRide() {
   const [cancelSuccess, setCancelSuccess] = useState('');
   const [socketStatus, setSocketStatus] = useState('connecting');
   const [liveCaptainLocation, setLiveCaptainLocation] = useState(null);
+  const [lastLocationAt, setLastLocationAt] = useState(null);
+  const [isLocationStale, setIsLocationStale] = useState(false);
 
-  const loadRide = useCallback(async () => {
+  const loadRide = useCallback(async (signal) => {
     if (!rideId) {
       setIsNotFound(true);
       setIsLoading(false);
@@ -80,9 +84,15 @@ export default function ActiveRide() {
     setIsNotFound(false);
 
     try {
-      const data = await getRideById(rideId);
+      const data = await getRideById(rideId, { signal });
       setRide(data);
+      if (data?.captain?.location) {
+        setLastLocationAt((prev) => prev || Date.now());
+      }
     } catch (err) {
+      if (err?.name === 'AbortError' || err?.code === 'ERR_CANCELED') {
+        return;
+      }
       if (err?.status === 404 || err?.code === 'NOT_FOUND') {
         setIsNotFound(true);
         setRide(null);
@@ -95,7 +105,9 @@ export default function ActiveRide() {
   }, [rideId]);
 
   useEffect(() => {
-    loadRide();
+    const controller = new AbortController();
+    loadRide(controller.signal);
+    return () => controller.abort();
   }, [loadRide]);
 
   // Subscribe to live ride updates and captain location via shared Socket.io client
@@ -109,16 +121,23 @@ export default function ActiveRide() {
     }
 
     setSocketStatus(socket.connected ? 'connected' : 'connecting');
+    let hadDisconnect = false;
 
     function handleConnect() {
       setSocketStatus('connected');
+      if (hadDisconnect) {
+        hadDisconnect = false;
+        loadRide();
+      }
     }
 
     function handleDisconnect() {
+      hadDisconnect = true;
       setSocketStatus('disconnected');
     }
 
     function handleConnectError() {
+      hadDisconnect = true;
       setSocketStatus('error');
     }
 
@@ -147,7 +166,11 @@ export default function ActiveRide() {
 
       if (payload.captain?.location) {
         const pt = normalizePoint(payload.captain.location);
-        if (pt) setLiveCaptainLocation(pt);
+        if (pt) {
+          setLiveCaptainLocation(pt);
+          setLastLocationAt(Date.now());
+          setIsLocationStale(false);
+        }
       }
     }
 
@@ -159,6 +182,8 @@ export default function ActiveRide() {
       const pt = normalizePoint(payload.location || payload);
       if (pt) {
         setLiveCaptainLocation(pt);
+        setLastLocationAt(Date.now());
+        setIsLocationStale(false);
       }
 
       if (payload.eta !== undefined && payload.eta !== null) {
@@ -179,7 +204,23 @@ export default function ActiveRide() {
       socket.off('ride:update', handleRideUpdate);
       socket.off('ride:location', handleRideLocation);
     };
-  }, [rideId]);
+  }, [rideId, loadRide]);
+
+  // Monitor stale captain GPS updates during active en-route/in-progress states
+  useEffect(() => {
+    const activeTrackingStatuses = new Set(['ASSIGNED', 'ARRIVING', 'IN_PROGRESS']);
+    if (!lastLocationAt || !activeTrackingStatuses.has(ride?.status)) {
+      setIsLocationStale(false);
+      return;
+    }
+
+    const checkStale = () => {
+      setIsLocationStale(Date.now() - lastLocationAt > LOCATION_STALE_MS);
+    };
+    checkStale();
+    const interval = setInterval(checkStale, 10000);
+    return () => clearInterval(interval);
+  }, [lastLocationAt, ride?.status]);
 
   const pickup = ride?.pickup || navState.pickup || null;
   const drop = ride?.drop || navState.drop || null;
@@ -352,7 +393,15 @@ export default function ActiveRide() {
           <RouteMap
             pickup={pickup?.point || pickup}
             drop={drop?.point || drop}
-            captain={liveCaptainLocation || captain?.location || null}
+            captain={
+              liveCaptainLocation || captain?.location
+                ? {
+                    ...(captain || {}),
+                    location: liveCaptainLocation || captain?.location,
+                    isStale: isLocationStale,
+                  }
+                : null
+            }
             routeGeometry={routeInfo?.geometry || []}
             isFallbackRoute={Boolean(routeInfo?.isFallback)}
           />
@@ -459,12 +508,25 @@ export default function ActiveRide() {
                   </div>
                 </div>
 
-                {ride?.eta !== null && ride?.eta !== undefined && (
-                  <div className="text-right shrink-0">
-                    <p className="text-[11px] font-semibold text-neutral-500 uppercase">ETA</p>
-                    <p className="text-sm font-extrabold text-[#111111]">{ride.eta} min</p>
-                  </div>
-                )}
+                <div className="flex items-center gap-2 shrink-0">
+                  {ride?.eta !== null && ride?.eta !== undefined && (
+                    <div className="text-right">
+                      <p className="text-[11px] font-semibold text-neutral-500 uppercase">ETA</p>
+                      <p className="text-sm font-extrabold text-[#111111]">
+                        {formatDurationMin(ride.eta)}
+                      </p>
+                    </div>
+                  )}
+                  {captain.phone && (
+                    <a
+                      href={`tel:${captain.phone}`}
+                      aria-label="Call captain"
+                      className="min-h-[38px] px-3 rounded-xl bg-[#FFD400] text-[#111111] text-xs font-bold flex items-center justify-center hover:brightness-95 transition"
+                    >
+                      Call
+                    </a>
+                  )}
+                </div>
               </div>
             ) : currentStatus === 'SEARCHING' ? (
               <div className="rounded-2xl border border-neutral-200 bg-neutral-50 p-3.5 flex items-center gap-3">
@@ -477,6 +539,15 @@ export default function ActiveRide() {
                 </p>
               </div>
             ) : null}
+
+            {isLocationStale && (
+              <div
+                role="status"
+                className="px-3.5 py-2 rounded-xl bg-[#FFD400]/20 border border-[#FFD400] text-xs font-medium text-[#111111]"
+              >
+                Captain GPS signal is delayed; showing last known location.
+              </div>
+            )}
 
             {/* Pickup & Destination Addresses */}
             <div className="bg-neutral-50 border border-neutral-200 rounded-2xl p-3.5 space-y-2">
