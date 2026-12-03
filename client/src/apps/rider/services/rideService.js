@@ -28,6 +28,17 @@ function normalizeEstimateResponse(payload) {
     throw new Error('Invalid fare estimate response from server.');
   }
 
+  const rawBreakdown = data.breakdown && typeof data.breakdown === 'object' ? data.breakdown : null;
+  const breakdown = rawBreakdown
+    ? {
+        baseFare: rawBreakdown.baseFare ?? null,
+        distanceFare: rawBreakdown.distanceFare ?? null,
+        timeFare: rawBreakdown.timeFare ?? null,
+        surgeAmount: rawBreakdown.surgeAmount ?? null,
+        discount: rawBreakdown.discount ?? null,
+      }
+    : null;
+
   return {
     estimateId: data.estimateId ?? data.id ?? null,
     distanceKm: data.distanceKm ?? data.distance ?? null,
@@ -35,22 +46,32 @@ function normalizeEstimateResponse(payload) {
     fare: data.fare ?? null,
     surge: data.surge ?? data.surgeMultiplier ?? 1,
     expiresAt: data.expiresAt ?? null,
+    breakdown,
     raw: data,
   };
+}
+
+export function isEstimateExpired(estimate) {
+  if (!estimate?.expiresAt) return false;
+  const ts = new Date(estimate.expiresAt).getTime();
+  if (!Number.isFinite(ts)) return false;
+  return Date.now() >= ts;
 }
 
 /**
  * Requests a fare estimate from the backend using the shared Axios client.
  * Never calculates or mocks fares on the client.
  */
-export async function requestFareEstimate({ pickup, drop }) {
+export async function requestFareEstimate({ pickup, drop }, options = {}) {
   const payload = {
     pickup: formatLocationPayload(pickup, 'pickup'),
     drop: formatLocationPayload(drop, 'drop'),
   };
 
   try {
-    const response = await api.post(FARE_ESTIMATE_ENDPOINT, payload);
+    const response = await api.post(FARE_ESTIMATE_ENDPOINT, payload, {
+      signal: options?.signal,
+    });
     return normalizeEstimateResponse(response);
   } catch (err) {
     if (err?.code === 'ESTIMATE_EXPIRED' || err?.status === 410) {
@@ -163,7 +184,7 @@ function normalizeRideDetailsResponse(payload) {
  * Fetches ride details by ID using the shared Axios client.
  * Matches SPEC.md Section 4.3 (GET /api/rides/:rideId).
  */
-export async function getRideById(rideId) {
+export async function getRideById(rideId, options = {}) {
   const id = typeof rideId === 'string' || typeof rideId === 'number' ? String(rideId).trim() : '';
   if (!id) {
     const invalidErr = new Error('A valid ride ID is required.');
@@ -172,7 +193,9 @@ export async function getRideById(rideId) {
   }
 
   try {
-    const response = await api.get(`${CREATE_RIDE_ENDPOINT}/${encodeURIComponent(id)}`);
+    const response = await api.get(`${CREATE_RIDE_ENDPOINT}/${encodeURIComponent(id)}`, {
+      signal: options?.signal,
+    });
     return normalizeRideDetailsResponse(response);
   } catch (err) {
     if (err?.status === 404 || err?.code === 'NOT_FOUND') {

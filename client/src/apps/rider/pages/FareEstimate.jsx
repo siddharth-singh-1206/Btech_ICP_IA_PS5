@@ -2,7 +2,7 @@ import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { useLocation, useNavigate } from 'react-router-dom';
 import RouteMap from '../components/RouteMap.jsx';
 import FareCard from '../components/FareCard.jsx';
-import { createRide, requestFareEstimate } from '../services/rideService.js';
+import { createRide, isEstimateExpired, requestFareEstimate } from '../services/rideService.js';
 import { fetchRoute } from '../../../map/Routing.js';
 import { isValidPoint } from '../../../map/MapUtils.js';
 
@@ -44,7 +44,7 @@ export default function FareEstimate() {
   const [bookingError, setBookingError] = useState('');
   const [bookedRide, setBookedRide] = useState(null);
 
-  const loadEstimate = useCallback(async () => {
+  const loadEstimate = useCallback(async (signal) => {
     if (!hasValidLocations) return;
 
     setIsLoadingEstimate(true);
@@ -52,9 +52,12 @@ export default function FareEstimate() {
     setBookingError('');
     setBookingStatus('IDLE');
     try {
-      const result = await requestFareEstimate({ pickup, drop });
+      const result = await requestFareEstimate({ pickup, drop }, { signal });
       setEstimate(result);
     } catch (err) {
+      if (err?.name === 'AbortError' || err?.code === 'ERR_CANCELED') {
+        return;
+      }
       setEstimate(null);
       setEstimateError(err?.message || 'Unable to fetch fare estimate from server.');
     } finally {
@@ -63,7 +66,9 @@ export default function FareEstimate() {
   }, [hasValidLocations, pickup, drop]);
 
   useEffect(() => {
-    loadEstimate();
+    const controller = new AbortController();
+    loadEstimate(controller.signal);
+    return () => controller.abort();
   }, [loadEstimate]);
 
   // Fetch route geometry if navigated without precomputed routeInfo
@@ -80,6 +85,11 @@ export default function FareEstimate() {
 
   async function handleContinueToBook() {
     if (isBooking || isLoadingEstimate || !estimate || estimate.fare === null || estimate.fare === undefined) {
+      return;
+    }
+
+    if (isEstimateExpired(estimate)) {
+      setEstimateError('Fare estimate has expired. Please refresh to get an updated fare.');
       return;
     }
 
@@ -254,11 +264,14 @@ export default function FareEstimate() {
             durationMin={durationMin}
             fare={estimate?.fare ?? null}
             surge={estimate?.surge ?? null}
+            breakdown={estimate?.breakdown ?? null}
             paymentMethod={paymentMethod}
             onPaymentMethodChange={setPaymentMethod}
-            isLoading={isLoadingEstimate || isBooking}
+            isLoading={isLoadingEstimate}
+            isBooking={isBooking}
+            isExpired={isEstimateExpired(estimate)}
             error={estimateError}
-            onRetry={loadEstimate}
+            onRetry={() => loadEstimate()}
             onContinueToBook={handleContinueToBook}
             isRouteFallback={Boolean(routeInfo?.isFallback)}
             routeWarning={routeInfo?.warning || ''}
