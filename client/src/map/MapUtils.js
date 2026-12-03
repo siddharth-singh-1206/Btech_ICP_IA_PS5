@@ -2,6 +2,8 @@ import api from '../services/api.js';
 
 const NOMINATIM_BASE_URL = 'https://nominatim.openstreetmap.org';
 const CACHE_TTL_MS = 60 * 1000;
+const MAX_CACHE_ENTRIES = 100;
+const GEOCODE_TIMEOUT_MS = 8000;
 const MIN_QUERY_LENGTH = 2;
 
 const searchCache = new Map();
@@ -57,6 +59,32 @@ export function normalizePoint(input) {
 
 export function isValidPoint(input) {
   return normalizePoint(input) !== null;
+}
+
+/**
+ * Checks whether a point is valid and not the uninitialized [0, 0] default.
+ */
+export function isUsablePoint(input) {
+  const pt = normalizePoint(input);
+  if (!pt) return false;
+  return !(pt.latitude === 0 && pt.longitude === 0);
+}
+
+export function formatDistanceKm(distanceKm) {
+  const num = Number(distanceKm);
+  if (!Number.isFinite(num) || num < 0) return '—';
+  if (num < 1) return `${Math.round(num * 1000)} m`;
+  return `${num.toFixed(1)} km`;
+}
+
+export function formatDurationMin(durationMin) {
+  const num = Number(durationMin);
+  if (!Number.isFinite(num) || num < 0) return '—';
+  const rounded = Math.max(1, Math.round(num));
+  if (rounded < 60) return `${rounded} min`;
+  const hrs = Math.floor(rounded / 60);
+  const mins = rounded % 60;
+  return mins > 0 ? `${hrs}h ${mins}m` : `${hrs}h`;
 }
 
 /**
@@ -137,7 +165,38 @@ function getCachedEntry(cache, key) {
 }
 
 function setCachedEntry(cache, key, value) {
+  if (cache.size >= MAX_CACHE_ENTRIES) {
+    const oldestKey = cache.keys().next().value;
+    if (oldestKey !== undefined) {
+      cache.delete(oldestKey);
+    }
+  }
   cache.set(key, { value, expiresAt: Date.now() + CACHE_TTL_MS });
+}
+
+function createTimeoutSignal(externalSignal, timeoutMs = GEOCODE_TIMEOUT_MS) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(new DOMException('Geocoding request timed out', 'TimeoutError')), timeoutMs);
+
+  const onExternalAbort = () => controller.abort(externalSignal?.reason);
+  if (externalSignal) {
+    if (externalSignal.aborted) {
+      clearTimeout(timer);
+      controller.abort(externalSignal.reason);
+    } else {
+      externalSignal.addEventListener('abort', onExternalAbort, { once: true });
+    }
+  }
+
+  return {
+    signal: controller.signal,
+    cleanup: () => {
+      clearTimeout(timer);
+      if (externalSignal) {
+        externalSignal.removeEventListener('abort', onExternalAbort);
+      }
+    },
+  };
 }
 
 function formatNominatimResult(item) {
@@ -214,13 +273,19 @@ export async function searchLocations(query, options = {}) {
         // Fall through to Nominatim if /api/map is not mounted yet
       }
 
-      const response = await fetch(`${NOMINATIM_BASE_URL}/search?${params.toString()}`, {
-        method: 'GET',
-        headers: {
-          Accept: 'application/json',
-        },
-        signal,
-      });
+      const { signal: fetchSignal, cleanup } = createTimeoutSignal(signal);
+      let response;
+      try {
+        response = await fetch(`${NOMINATIM_BASE_URL}/search?${params.toString()}`, {
+          method: 'GET',
+          headers: {
+            Accept: 'application/json',
+          },
+          signal: fetchSignal,
+        });
+      } finally {
+        cleanup();
+      }
 
       if (!response.ok) {
         throw new Error(`Geocoding service returned status ${response.status}`);
@@ -311,13 +376,19 @@ export async function reverseGeocode(pointOrLat, maybeLng, options = {}) {
         // Fall through to Nominatim if /api/map is not mounted yet
       }
 
-      const response = await fetch(`${NOMINATIM_BASE_URL}/reverse?${params.toString()}`, {
-        method: 'GET',
-        headers: {
-          Accept: 'application/json',
-        },
-        signal,
-      });
+      const { signal: fetchSignal, cleanup } = createTimeoutSignal(signal);
+      let response;
+      try {
+        response = await fetch(`${NOMINATIM_BASE_URL}/reverse?${params.toString()}`, {
+          method: 'GET',
+          headers: {
+            Accept: 'application/json',
+          },
+          signal: fetchSignal,
+        });
+      } finally {
+        cleanup();
+      }
 
       if (!response.ok) {
         throw new Error(`Reverse geocoding failed with status ${response.status}`);
