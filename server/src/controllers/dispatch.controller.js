@@ -1,4 +1,5 @@
 import { sendSuccess, AppError } from '../middlewares/error.middleware.js';
+import { isValidCoordinates } from '../utils/geo.utils.js';
 import {
   acceptOffer,
   createMockRide,
@@ -53,8 +54,8 @@ export async function declineOfferHandler(req, res, next) {
 export async function createMockRideHandler(req, res, next) {
   try {
     const { pickup, drop, fare } = req.body || {};
-    if (!pickup?.lat || !pickup?.lng || !drop?.lat || !drop?.lng) {
-      throw new AppError(400, 'VALIDATION_ERROR', 'pickup and drop with lat/lng are required');
+    if (!isValidCoordinates(pickup?.lat, pickup?.lng) || !isValidCoordinates(drop?.lat, drop?.lng)) {
+      throw new AppError(400, 'VALIDATION_ERROR', 'pickup and drop with valid numeric lat/lng are required');
     }
     const ride = createMockRide({
       riderId: req.user._id,

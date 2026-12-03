@@ -13,6 +13,8 @@ const __dirname = path.dirname(__filename);
 
 // Active server-side offer expiration timers keyed by rideId
 const activeTimers = new Map();
+// Per-ride lock to prevent concurrent startDispatch calls creating duplicate offers
+const dispatchingRides = new Set();
 
 // Optional realtime emitter injected by server/src/realtime/socket.js
 let realtimeEmitter = null;
@@ -286,6 +288,39 @@ async function markRideNoCaptain(ride) {
   });
 }
 
+async function getCaptainsWithActivePendingOffers() {
+  const now = new Date();
+  const { RideModel } = await resolveExternalModels();
+  if (RideModel && isDbConnected()) {
+    const pending = await Offer.find({ status: 'PENDING', expiresAt: { $gt: now } })
+      .select('captainId')
+      .lean();
+    return new Set(pending.map((o) => String(o.captainId)));
+  }
+  const busy = new Set();
+  for (const offer of mockStore.offers.values()) {
+    if (offer.status === 'PENDING' && new Date(offer.expiresAt) > now) {
+      busy.add(String(offer.captainId));
+    }
+  }
+  return busy;
+}
+
+async function hasActivePendingOfferForRide(rideId) {
+  const now = new Date();
+  const { RideModel } = await resolveExternalModels();
+  if (RideModel && isDbConnected()) {
+    const existing = await Offer.findOne({ rideId, status: 'PENDING', expiresAt: { $gt: now } }).lean();
+    return existing;
+  }
+  for (const offer of mockStore.offers.values()) {
+    if (String(offer.rideId) === String(rideId) && offer.status === 'PENDING' && new Date(offer.expiresAt) > now) {
+      return offer;
+    }
+  }
+  return null;
+}
+
 /**
  * Finds the nearest eligible captain within the first matching radius (2 -> 4 -> 6 km)
  * and sends a single sequential offer with a 15-second server-side expiry timer.
@@ -304,8 +339,11 @@ export async function dispatchNextCaptain(rideId, startRadiusIndex = 0) {
     throw new AppError(400, 'VALIDATION_ERROR', 'Ride pickup coordinates are invalid');
   }
 
-  const triedCaptainIds = await getTriedCaptainIdsForRide(rideId);
-  const eligibleCaptains = await fetchEligibleCaptains();
+  const [triedCaptainIds, pendingCaptainIds, eligibleCaptains] = await Promise.all([
+    getTriedCaptainIdsForRide(rideId),
+    getCaptainsWithActivePendingOffers(),
+    fetchEligibleCaptains(),
+  ]);
   const radii = env.dispatchRadiiKm; // [2, 4, 6]
 
   let chosenCaptain = null;
@@ -317,7 +355,8 @@ export async function dispatchNextCaptain(rideId, startRadiusIndex = 0) {
     const candidates = [];
 
     for (const captain of eligibleCaptains) {
-      if (triedCaptainIds.has(String(captain._id))) continue;
+      const cid = String(captain._id);
+      if (triedCaptainIds.has(cid) || pendingCaptainIds.has(cid)) continue;
       const coords = captain.location?.coordinates;
       if (!Array.isArray(coords) || coords.length < 2) continue;
 
@@ -393,21 +432,36 @@ export async function dispatchNextCaptain(rideId, startRadiusIndex = 0) {
 }
 
 export async function startDispatch(rideId) {
-  const ride = await fetchRideById(rideId);
-  if (!ride) {
-    throw new AppError(404, 'NOT_FOUND', `Ride ${rideId} not found`);
-  }
-  if (ride.status !== 'SEARCHING') {
-    throw new AppError(409, 'RIDE_ALREADY_ASSIGNED', `Ride is already in status ${ride.status}`);
+  const key = String(rideId);
+  if (dispatchingRides.has(key)) {
+    throw new AppError(409, 'DISPATCH_IN_PROGRESS', 'Dispatch is already starting for this ride');
   }
 
-  emitEvent('admin:live', 'admin:live', {
-    type: 'DISPATCH_STARTED',
-    timestamp: new Date().toISOString(),
-    data: { rideId: String(ride._id), pickup: ride.pickup },
-  });
+  dispatchingRides.add(key);
+  try {
+    const ride = await fetchRideById(rideId);
+    if (!ride) {
+      throw new AppError(404, 'NOT_FOUND', `Ride ${rideId} not found`);
+    }
+    if (ride.status !== 'SEARCHING') {
+      throw new AppError(409, 'RIDE_ALREADY_ASSIGNED', `Ride is already in status ${ride.status}`);
+    }
 
-  return dispatchNextCaptain(rideId, 0);
+    const activeOffer = await hasActivePendingOfferForRide(rideId);
+    if (activeOffer) {
+      return { status: 'OFFER_SENT', offer: activeOffer };
+    }
+
+    emitEvent('admin:live', 'admin:live', {
+      type: 'DISPATCH_STARTED',
+      timestamp: new Date().toISOString(),
+      data: { rideId: String(ride._id), pickup: ride.pickup },
+    });
+
+    return await dispatchNextCaptain(rideId, 0);
+  } finally {
+    dispatchingRides.delete(key);
+  }
 }
 
 async function handleOfferTimeout(offerId, rideId) {
