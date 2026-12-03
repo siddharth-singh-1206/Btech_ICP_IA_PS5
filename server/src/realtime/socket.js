@@ -1,0 +1,175 @@
+import { Server } from 'socket.io';
+import { env } from '../config/env.js';
+import { verifyToken } from '../middlewares/auth.middleware.js';
+import User from '../models/User.js';
+import { isDbConnected } from '../config/db.js';
+import {
+  acceptOffer,
+  declineOffer,
+  getMockCaptainByUserId,
+  setRealtimeEmitter,
+  updateCaptainLocation,
+  upsertMockCaptain,
+} from '../services/dispatch.service.js';
+import fs from 'fs';
+import path from 'path';
+import { fileURLToPath } from 'url';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+
+async function resolveCaptainIdForUser(user) {
+  const captainPath = path.resolve(__dirname, '../models/Captain.js');
+  if (fs.existsSync(captainPath) && isDbConnected()) {
+    const mod = await import('../models/Captain.js');
+    const CaptainModel = mod.default || mod.Captain;
+    const cap = await CaptainModel.findOne({ userId: user._id }).select('_id').lean();
+    return cap ? String(cap._id) : null;
+  }
+
+  // Fallback to mock store when Captain.js is not yet created
+  let cap = getMockCaptainByUserId(user._id);
+  if (!cap) {
+    cap = upsertMockCaptain({
+      userId: user._id,
+      name: user.name,
+      phone: user.phone,
+    });
+  }
+  return String(cap._id);
+}
+
+export function initSocketServer(httpServer) {
+  const io = new Server(httpServer, {
+    cors: {
+      origin: env.clientUrl,
+      credentials: true,
+    },
+  });
+
+  // Wire dispatch service emitter -> Socket.io rooms
+  setRealtimeEmitter((room, event, payload) => {
+    io.to(room).emit(event, payload);
+  });
+
+  // JWT Socket Authentication Middleware
+  io.use(async (socket, next) => {
+    try {
+      const authToken = socket.handshake.auth?.token;
+      const headerToken = socket.handshake.headers?.authorization?.replace(/^Bearer\s+/i, '');
+      const token = authToken || headerToken;
+
+      if (!token) {
+        return next(new Error('UNAUTHORIZED: Missing JWT token'));
+      }
+
+      const decoded = verifyToken(token);
+      if (isDbConnected()) {
+        const user = await User.findById(decoded.sub);
+        if (!user || !user.isActive) {
+          return next(new Error('UNAUTHORIZED: Invalid or inactive user'));
+        }
+        socket.user = user;
+      } else {
+        // Allows socket testing in mock mode if DB is offline
+        socket.user = { _id: decoded.sub, role: decoded.role, email: decoded.email, name: 'User' };
+      }
+
+      next();
+    } catch (err) {
+      next(new Error('UNAUTHORIZED: Invalid or expired token'));
+    }
+  });
+
+  io.on('connection', async (socket) => {
+    const userId = String(socket.user._id);
+    const role = socket.user.role;
+
+    socket.join(`user:${userId}`);
+
+    if (role === 'ADMIN') {
+      socket.join('admin:live');
+    }
+
+    if (role === 'CAPTAIN') {
+      const captainId = await resolveCaptainIdForUser(socket.user);
+      if (captainId) {
+        socket.captainId = captainId;
+        socket.join(`captain:${captainId}`);
+      }
+    }
+
+    // Captain -> Server: live location update (strictly scoped to socket's own captain)
+    socket.on('captain:location', async (payload = {}, ack) => {
+      try {
+        if (role !== 'CAPTAIN') {
+          throw new Error('FORBIDDEN: Only captains can emit captain:location');
+        }
+        const { lat, lng, heading = 0, speed = 0 } = payload;
+        const updated = await updateCaptainLocation(socket.user._id, { lat, lng, heading, speed });
+
+        io.to('admin:live').emit('admin:live', {
+          type: 'CAPTAIN_LOCATION',
+          timestamp: new Date().toISOString(),
+          data: {
+            captainId: String(updated._id),
+            userId,
+            lat,
+            lng,
+            heading,
+            speed,
+          },
+        });
+
+        if (typeof ack === 'function') ack({ success: true });
+      } catch (err) {
+        if (typeof ack === 'function') {
+          ack({ success: false, error: { code: err.code || 'VALIDATION_ERROR', message: err.message } });
+        }
+      }
+    });
+
+    // Captain -> Server: accept offer
+    socket.on('offer:accept', async (payload = {}, ack) => {
+      try {
+        if (role !== 'CAPTAIN') {
+          throw new Error('FORBIDDEN: Only captains can accept offers');
+        }
+        const result = await acceptOffer(payload.offerId, socket.user._id);
+        if (typeof ack === 'function') ack({ success: true, data: result });
+      } catch (err) {
+        if (typeof ack === 'function') {
+          ack({
+            success: false,
+            error: { code: err.code || 'OFFER_ERROR', message: err.message },
+          });
+        }
+      }
+    });
+
+    // Captain -> Server: decline offer
+    socket.on('offer:decline', async (payload = {}, ack) => {
+      try {
+        if (role !== 'CAPTAIN') {
+          throw new Error('FORBIDDEN: Only captains can decline offers');
+        }
+        const result = await declineOffer(payload.offerId, socket.user._id);
+        if (typeof ack === 'function') ack({ success: true, data: result });
+      } catch (err) {
+        if (typeof ack === 'function') {
+          ack({
+            success: false,
+            error: { code: err.code || 'OFFER_ERROR', message: err.message },
+          });
+        }
+      }
+    });
+
+    // Optional room subscription for ride updates
+    socket.on('ride:join', ({ rideId } = {}) => {
+      if (rideId) socket.join(`ride:${rideId}`);
+    });
+  });
+
+  return io;
+}
