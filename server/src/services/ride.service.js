@@ -1,11 +1,18 @@
 import Ride, { PAYMENT_METHODS } from '../models/Ride.js';
 import Estimate from '../models/Estimate.js';
 import Offer from '../models/Offer.js';
+import { env } from '../config/env.js';
 import { isDbConnected } from '../config/db.js';
+import { getLocalUserById, newLocalId, readLocalDb, writeLocalDb } from '../config/localDb.js';
 import { AppError } from '../middlewares/error.middleware.js';
 import { startDispatch } from './dispatch.service.js';
 import { getCaptainByUserId, releaseCaptainFromRide } from '../utils/captain.utils.js';
-import { calculateFareMetrics, calculateFinalFareOnCompletion } from './fare.service.js';
+import {
+  calculateFareMetrics,
+  calculateFinalFareOnCompletion,
+  getLocalEstimateById,
+  markLocalEstimateUsed,
+} from './fare.service.js';
 import { generateOtpPayload, verifyRideOtpAndStart } from './otp.service.js';
 import { settleCaptainEarningForCompletedRide } from './payment.service.js';
 import { debitWallet, runWithOptionalTransaction } from './wallet.service.js';
@@ -66,6 +73,22 @@ export function serializeRideForUser(ride, actorUser) {
   delete plain.otp;
   delete plain.otpHash;
 
+  if (plain.captainId && typeof plain.captainId === 'object' && plain.captainId._id) {
+    const cap = plain.captainId;
+    const capUser = cap.userId && typeof cap.userId === 'object' ? cap.userId : null;
+    plain.captain = {
+      id: String(cap._id),
+      name: capUser?.name || null,
+      phone: capUser?.phone || null,
+      rating: cap.rating ?? null,
+      vehicleNumber: cap.vehicleNumber,
+      vehicleModel: cap.vehicleModel,
+      vehicleColour: cap.vehicleColour,
+      location: cap.location,
+    };
+    plain.captainId = String(cap._id);
+  }
+
   const isRiderOwner =
     actorUser &&
     actorUser.role === 'RIDER' &&
@@ -104,7 +127,87 @@ export async function createRide({
   routeDurationMin = null,
 }) {
   if (!isDbConnected()) {
-    throw new AppError(503, 'DB_UNAVAILABLE', 'Database connection is required to create a ride');
+    if (env.nodeEnv === 'production') {
+      throw new AppError(503, 'DB_UNAVAILABLE', 'Database connection is required to create a ride');
+    }
+
+    if (!PAYMENT_METHODS.includes(paymentMethod)) {
+      throw new AppError(400, 'VALIDATION_ERROR', `paymentMethod must be one of: ${PAYMENT_METHODS.join(', ')}`);
+    }
+
+    let localFareData;
+    if (estimateId) {
+      const est = getLocalEstimateById(estimateId);
+      if (!est) throw new AppError(404, 'NOT_FOUND', 'Fare estimate not found');
+      if (String(est.riderId) !== String(riderId)) {
+        throw new AppError(403, 'FORBIDDEN', 'Fare estimate belongs to another rider');
+      }
+      if (est.usedByRideId) {
+        throw new AppError(409, 'ESTIMATE_ALREADY_USED', 'Fare estimate has already been used');
+      }
+      if (new Date(est.expiresAt) <= new Date()) {
+        throw new AppError(400, 'ESTIMATE_EXPIRED', 'Fare estimate has expired; please request a new estimate');
+      }
+      localFareData = {
+        distanceKm: est.distanceKm,
+        durationMin: est.durationMin,
+        fare: est.fare,
+        surgeMultiplier: est.surgeMultiplier,
+        breakdown: est.fareBreakdown,
+      };
+    } else {
+      localFareData = await calculateFareMetrics({
+        pickup,
+        drop,
+        routeDistanceKm,
+        routeDurationMin,
+      });
+    }
+
+    const otpPayload = generateOtpPayload();
+    const now = new Date().toISOString();
+    const localRide = {
+      _id: newLocalId(),
+      riderId: String(riderId),
+      captainId: null,
+      estimateId: estimateId ? String(estimateId) : null,
+      pickup: { address: pickup.address || '', lat: pickup.lat, lng: pickup.lng },
+      drop: { address: drop.address || '', lat: drop.lat, lng: drop.lng },
+      distanceKm: localFareData.distanceKm,
+      durationMin: localFareData.durationMin,
+      fare: localFareData.fare,
+      estimatedFare: localFareData.fare,
+      fareLocked: true,
+      surgeMultiplier: localFareData.surgeMultiplier,
+      fareBreakdown: localFareData.breakdown,
+      status: 'SEARCHING',
+      paymentMethod,
+      paymentStatus: 'PENDING',
+      otp: otpPayload.otp,
+      otpHash: otpPayload.otpHash,
+      otpExpiresAt: otpPayload.otpExpiresAt.toISOString(),
+      otpMaxAttempts: otpPayload.otpMaxAttempts,
+      otpAttempts: 0,
+      otpVerified: false,
+      createdAt: now,
+      updatedAt: now,
+    };
+
+    const db = readLocalDb();
+    db.rides.push(localRide);
+    writeLocalDb(db);
+    if (estimateId) markLocalEstimateUsed(estimateId, localRide._id);
+
+    let dispatchResult = null;
+    try {
+      dispatchResult = await startDispatch(localRide._id);
+    } catch (err) {
+      dispatchResult = { status: 'DISPATCH_ERROR', error: err.message };
+    }
+
+    const freshDb = readLocalDb();
+    const savedRide = freshDb.rides.find((r) => String(r._id) === String(localRide._id)) || localRide;
+    return { ride: savedRide, dispatch: dispatchResult };
   }
 
   if (!PAYMENT_METHODS.includes(paymentMethod)) {
@@ -197,10 +300,53 @@ export async function createRide({
 
 export async function getRideById({ rideId, actorUser }) {
   if (!isDbConnected()) {
-    throw new AppError(503, 'DB_UNAVAILABLE', 'Database connection is required');
+    if (env.nodeEnv === 'production') {
+      throw new AppError(503, 'DB_UNAVAILABLE', 'Database connection is required');
+    }
+    const db = readLocalDb();
+    const ride = db.rides.find((r) => String(r._id) === String(rideId));
+    if (!ride) throw new AppError(404, 'NOT_FOUND', `Ride ${rideId} not found`);
+
+    if (actorUser.role === 'RIDER') {
+      if (String(ride.riderId) !== String(actorUser._id)) {
+        throw new AppError(403, 'FORBIDDEN', 'You are not authorized to access this ride');
+      }
+    } else if (actorUser.role === 'CAPTAIN') {
+      const captain = await getCaptainByUserId(actorUser._id);
+      if (!captain || !ride.captainId || String(ride.captainId) !== String(captain._id)) {
+        throw new AppError(403, 'FORBIDDEN', 'You are not authorized to access this ride');
+      }
+    } else if (actorUser.role !== 'ADMIN') {
+      throw new AppError(403, 'FORBIDDEN', 'Role is not authorized to access rides');
+    }
+
+    if (ride.captainId) {
+      const cap = db.captains.find((c) => String(c._id) === String(ride.captainId));
+      if (cap) {
+        const capUser = getLocalUserById(cap.userId);
+        return {
+          ...ride,
+          captain: {
+            id: String(cap._id),
+            name: capUser?.name || null,
+            phone: capUser?.phone || null,
+            rating: cap.rating ?? null,
+            vehicleNumber: cap.vehicleNumber,
+            vehicleModel: cap.vehicleModel,
+            vehicleColour: cap.vehicleColour,
+            location: cap.location,
+          },
+        };
+      }
+    }
+    return ride;
   }
 
-  const ride = await Ride.findById(rideId);
+  const ride = await Ride.findById(rideId).populate({
+    path: 'captainId',
+    select: 'userId vehicleNumber vehicleModel vehicleColour rating location heading speed',
+    populate: { path: 'userId', select: 'name phone' },
+  });
   if (!ride) {
     throw new AppError(404, 'NOT_FOUND', `Ride ${rideId} not found`);
   }
@@ -211,7 +357,8 @@ export async function getRideById({ rideId, actorUser }) {
     }
   } else if (actorUser.role === 'CAPTAIN') {
     const captain = await getCaptainByUserId(actorUser._id);
-    if (!captain || !ride.captainId || String(ride.captainId) !== String(captain._id)) {
+    const rideCapId = ride.captainId?._id || ride.captainId;
+    if (!captain || !rideCapId || String(rideCapId) !== String(captain._id)) {
       throw new AppError(403, 'FORBIDDEN', 'You are not authorized to access this ride');
     }
   } else if (actorUser.role !== 'ADMIN') {
@@ -223,7 +370,28 @@ export async function getRideById({ rideId, actorUser }) {
 
 export async function markCaptainArriving({ rideId, captainUserId }) {
   if (!isDbConnected()) {
-    throw new AppError(503, 'DB_UNAVAILABLE', 'Database connection is required');
+    if (env.nodeEnv === 'production') {
+      throw new AppError(503, 'DB_UNAVAILABLE', 'Database connection is required');
+    }
+    const captain = await getCaptainByUserId(captainUserId);
+    if (!captain) throw new AppError(403, 'FORBIDDEN', 'No captain profile associated with this account');
+    const db = readLocalDb();
+    const ride = db.rides.find((r) => String(r._id) === String(rideId));
+    if (!ride) throw new AppError(404, 'NOT_FOUND', `Ride ${rideId} not found`);
+    if (!ride.captainId || String(ride.captainId) !== String(captain._id)) {
+      throw new AppError(403, 'FORBIDDEN', 'Only the assigned captain can mark arrival');
+    }
+    if (ride.status !== 'ASSIGNED') {
+      throw new AppError(409, 'INVALID_STATE_TRANSITION', `Cannot mark ARRIVING from status ${ride.status}`);
+    }
+    const now = new Date().toISOString();
+    ride.status = 'ARRIVING';
+    ride.arrivedAt = now;
+    ride.updatedAt = now;
+    writeLocalDb(db);
+    emitRideUpdate(ride, { eta: 0, otp: null });
+    emitAdminEvent('RIDE_ARRIVING', { rideId: String(ride._id), captainId: String(captain._id), arrivedAt: now });
+    return ride;
   }
 
   const captain = await getCaptainByUserId(captainUserId);
@@ -310,7 +478,55 @@ export async function completeRide({
   actualDurationMin = null,
 }) {
   if (!isDbConnected()) {
-    throw new AppError(503, 'DB_UNAVAILABLE', 'Database connection is required');
+    if (env.nodeEnv === 'production') {
+      throw new AppError(503, 'DB_UNAVAILABLE', 'Database connection is required');
+    }
+    const db = readLocalDb();
+    const ride = db.rides.find((r) => String(r._id) === String(rideId));
+    if (!ride) throw new AppError(404, 'NOT_FOUND', `Ride ${rideId} not found`);
+    if (actorUser.role === 'CAPTAIN') {
+      const captain = await getCaptainByUserId(actorUser._id);
+      if (!captain || !ride.captainId || String(ride.captainId) !== String(captain._id)) {
+        throw new AppError(403, 'FORBIDDEN', 'Only the assigned captain can complete this ride');
+      }
+    } else if (actorUser.role !== 'ADMIN') {
+      throw new AppError(403, 'FORBIDDEN', 'Not authorized to complete this ride');
+    }
+    if (ride.status !== 'IN_PROGRESS') {
+      throw new AppError(409, 'INVALID_STATE_TRANSITION', `Cannot complete ride in status ${ride.status}`);
+    }
+    const now = new Date();
+    const elapsedMin = ride.startedAt
+      ? Math.max(1, Math.ceil((now.getTime() - new Date(ride.startedAt).getTime()) / 60000))
+      : ride.durationMin;
+    const finalPricing = calculateFinalFareOnCompletion({
+      ride,
+      actualDistanceKm,
+      actualDurationMin: actualDurationMin ?? elapsedMin,
+    });
+    ride.status = 'COMPLETED';
+    ride.completedAt = now.toISOString();
+    ride.actualDistanceKm = finalPricing.actualDistanceKm;
+    ride.actualDurationMin = finalPricing.actualDurationMin;
+    ride.finalFare = finalPricing.finalFare;
+    ride.fare = finalPricing.finalFare;
+    ride.fareLocked = finalPricing.fareLocked;
+    ride.fareBreakdown = finalPricing.breakdown;
+    ride.updatedAt = ride.completedAt;
+    writeLocalDb(db);
+
+    if (ride.captainId) {
+      await releaseCaptainFromRide(ride.captainId, ride._id);
+    }
+    const earningSettlement = await settleCaptainEarningForCompletedRide({ ride });
+    emitRideUpdate(ride, { otp: null });
+    emitAdminEvent('RIDE_COMPLETED', {
+      rideId: String(ride._id),
+      finalFare: ride.finalFare,
+      paymentStatus: ride.paymentStatus,
+      completedAt: ride.completedAt,
+    });
+    return { ride, earningSettlement, paymentTransaction: null };
   }
 
   const ride = await Ride.findById(rideId);
@@ -430,7 +646,39 @@ export async function completeRide({
 
 export async function cancelRide({ rideId, actorUser, reason = '' }) {
   if (!isDbConnected()) {
-    throw new AppError(503, 'DB_UNAVAILABLE', 'Database connection is required');
+    if (env.nodeEnv === 'production') {
+      throw new AppError(503, 'DB_UNAVAILABLE', 'Database connection is required');
+    }
+    const db = readLocalDb();
+    const ride = db.rides.find((r) => String(r._id) === String(rideId));
+    if (!ride) throw new AppError(404, 'NOT_FOUND', `Ride ${rideId} not found`);
+    if (!['SEARCHING', 'ASSIGNED', 'ARRIVING'].includes(ride.status)) {
+      throw new AppError(409, 'INVALID_STATE_TRANSITION', `Cannot cancel ride in status ${ride.status}`);
+    }
+    if (actorUser.role === 'RIDER' && String(ride.riderId) !== String(actorUser._id)) {
+      throw new AppError(403, 'FORBIDDEN', 'You can only cancel your own rides');
+    }
+    const now = new Date().toISOString();
+    ride.status = 'CANCELLED';
+    ride.cancelledAt = now;
+    ride.cancelledBy = String(actorUser._id);
+    ride.cancelledByRole = actorUser.role;
+    ride.cancellationReason = String(reason || '').trim() || null;
+    ride.otp = null;
+    ride.otpHash = null;
+    ride.updatedAt = now;
+    for (const offer of db.offers) {
+      if (String(offer.rideId) === String(ride._id) && offer.status === 'PENDING') {
+        offer.status = 'CANCELLED';
+        offer.respondedAt = now;
+      }
+    }
+    writeLocalDb(db);
+    if (ride.captainId) {
+      await releaseCaptainFromRide(ride.captainId, ride._id);
+    }
+    emitRideUpdate(ride, { otp: null });
+    return ride;
   }
 
   const ride = await Ride.findById(rideId);
@@ -519,7 +767,30 @@ export async function getRideHistory({
   to,
 }) {
   if (!isDbConnected()) {
-    throw new AppError(503, 'DB_UNAVAILABLE', 'Database connection is required');
+    if (env.nodeEnv === 'production') {
+      throw new AppError(503, 'DB_UNAVAILABLE', 'Database connection is required');
+    }
+    const db = readLocalDb();
+    let list = db.rides;
+    if (actorUser.role === 'RIDER') {
+      list = list.filter((r) => String(r.riderId) === String(actorUser._id));
+    } else if (actorUser.role === 'CAPTAIN') {
+      const captain = await getCaptainByUserId(actorUser._id);
+      list = captain ? list.filter((r) => String(r.captainId) === String(captain._id)) : [];
+    }
+    if (status) list = list.filter((r) => r.status === status);
+    list = [...list]
+      .sort((a, b) => new Date(b.createdAt) - new Date(a.createdAt))
+      .map((r) => {
+        const { otp, otpHash, ...safe } = r;
+        return safe;
+      });
+    const total = list.length;
+    const skip = (page - 1) * limit;
+    return {
+      rides: list.slice(skip, skip + limit),
+      pagination: { page, limit, total, totalPages: Math.max(1, Math.ceil(total / limit)) },
+    };
   }
 
   const query = {};

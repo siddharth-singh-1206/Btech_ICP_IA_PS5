@@ -3,6 +3,7 @@ import { env } from '../config/env.js';
 import { verifyToken } from '../middlewares/auth.middleware.js';
 import User from '../models/User.js';
 import { isDbConnected } from '../config/db.js';
+import { readLocalDb } from '../config/localDb.js';
 import {
   acceptOffer,
   declineOffer,
@@ -26,6 +27,11 @@ async function resolveCaptainIdForUser(user) {
     const cap = await CaptainModel.findOne({ userId: user._id }).select('_id').lean();
     return cap ? String(cap._id) : null;
   }
+
+  // Local JSON DB fallback when DB is offline
+  const db = readLocalDb();
+  const localCap = db.captains.find((c) => String(c.userId) === String(user._id));
+  if (localCap) return String(localCap._id);
 
   // Fallback to mock store when Captain.js is not yet created
   let cap = getMockCaptainByUserId(user._id);
@@ -122,6 +128,30 @@ export function initSocketServer(httpServer) {
             speed,
           },
         });
+
+        // Forward live location to the rider of the captain's active ride
+        if (updated.activeRideId) {
+          let activeRide = null;
+          if (isDbConnected()) {
+            const ridePath = path.resolve(__dirname, '../models/Ride.js');
+            if (fs.existsSync(ridePath)) {
+              const rideMod = await import('../models/Ride.js');
+              const RideModel = rideMod.default || rideMod.Ride;
+              activeRide = await RideModel.findById(updated.activeRideId)
+                .select('riderId status')
+                .lean();
+            }
+          } else {
+            const db = readLocalDb();
+            activeRide = db.rides.find((r) => String(r._id) === String(updated.activeRideId)) || null;
+          }
+          if (activeRide && ['ASSIGNED', 'ARRIVING', 'IN_PROGRESS'].includes(activeRide.status)) {
+            io.to(`user:${activeRide.riderId}`).emit('ride:location', {
+              rideId: String(updated.activeRideId),
+              location: { lat, lng, heading, speed },
+            });
+          }
+        }
 
         if (typeof ack === 'function') ack({ success: true });
       } catch (err) {

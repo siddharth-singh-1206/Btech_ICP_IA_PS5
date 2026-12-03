@@ -42,6 +42,7 @@ export async function mountTeammateRoutes() {
     { prefix: '/api/wallet', file: './routes/wallet.routes.js' },
     { prefix: '/api/captains', file: './routes/captain.routes.js' },
     { prefix: '/api/admin', file: './routes/admin.routes.js' },
+    { prefix: '/api/map', file: './routes/map.routes.js' },
   ];
 
   for (const mount of optionalMounts) {

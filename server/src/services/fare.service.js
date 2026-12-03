@@ -1,6 +1,21 @@
+import mongoose from 'mongoose';
 import Estimate from '../models/Estimate.js';
 import Ride from '../models/Ride.js';
+import { env } from '../config/env.js';
 import { isDbConnected } from '../config/db.js';
+
+const localEstimates = new Map();
+
+export function getLocalEstimateById(id) {
+  return localEstimates.get(String(id)) || null;
+}
+
+export function markLocalEstimateUsed(id, rideId) {
+  const est = localEstimates.get(String(id));
+  if (est) {
+    est.usedByRideId = String(rideId);
+  }
+}
 import { AppError } from '../middlewares/error.middleware.js';
 import { getCaptainModel } from '../utils/captain.utils.js';
 import { estimateEtaMinutes, haversineDistanceKm, isValidCoordinates } from '../utils/geo.utils.js';
@@ -176,7 +191,7 @@ export async function createAndStoreEstimate({
   routeDistanceKm = null,
   routeDurationMin = null,
 }) {
-  if (!isDbConnected()) {
+  if (!isDbConnected() && env.nodeEnv === 'production') {
     throw new AppError(503, 'DB_UNAVAILABLE', 'Database connection is required for fare estimation');
   }
 
@@ -188,7 +203,7 @@ export async function createAndStoreEstimate({
   });
 
   const expiresAt = new Date(Date.now() + PRICING_CONFIG.estimateTtlMs);
-  const estimate = await Estimate.create({
+  const estimatePayload = {
     riderId,
     pickup: {
       address: pickup.address || '',
@@ -206,8 +221,20 @@ export async function createAndStoreEstimate({
     surgeMultiplier: metrics.surgeMultiplier,
     fareBreakdown: metrics.breakdown,
     expiresAt,
-  });
+  };
 
+  if (!isDbConnected()) {
+    const localEstimate = {
+      _id: String(new mongoose.Types.ObjectId()),
+      ...estimatePayload,
+      usedByRideId: null,
+      createdAt: new Date(),
+    };
+    localEstimates.set(localEstimate._id, localEstimate);
+    return localEstimate;
+  }
+
+  const estimate = await Estimate.create(estimatePayload);
   return estimate;
 }
 

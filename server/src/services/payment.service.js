@@ -1,6 +1,8 @@
 import Ride, { PAYMENT_METHODS } from '../models/Ride.js';
 import Transaction from '../models/Transaction.js';
+import { env } from '../config/env.js';
 import { isDbConnected } from '../config/db.js';
+import { newLocalId, readLocalDb, writeLocalDb } from '../config/localDb.js';
 import { AppError } from '../middlewares/error.middleware.js';
 import { getCaptainById, getCaptainByUserId } from '../utils/captain.utils.js';
 import { calculateCommissionSplit } from './fare.service.js';
@@ -26,6 +28,32 @@ export async function settleCaptainEarningForCompletedRide({ ride, session = nul
 
   const earningKey = `earning_${ride._id}`;
   const commissionKey = `commission_${ride._id}`;
+
+  if (!isDbConnected() && env.nodeEnv !== 'production') {
+    const db = readLocalDb();
+    const existingEarning = db.transactions.find(
+      (t) => String(t.rideId) === String(ride._id) && t.type === 'CAPTAIN_EARNING' && t.status === 'SUCCESS'
+    );
+    let earningTransaction = existingEarning || null;
+    if (!existingEarning && captainUserId && captainShare > 0) {
+      const creditResult = await creditWallet({
+        userId: captainUserId,
+        role: 'CAPTAIN',
+        amount: captainShare,
+        type: 'CAPTAIN_EARNING',
+        paymentMethod: ride.paymentMethod || 'CASH',
+        description: `Captain earning for ride ${ride._id}`,
+        idempotencyKey: earningKey,
+        rideId: ride._id,
+        riderId: ride.riderId,
+        captainId: ride.captainId,
+        captainUserId,
+        metadata: { finalFare: fareAmount, platformCommission },
+      });
+      earningTransaction = creditResult.transaction;
+    }
+    return { settled: true, captainShare, platformCommission, earningTransaction };
+  }
 
   const existingEarning = await Transaction.findOne(
     { rideId: ride._id, type: 'CAPTAIN_EARNING', status: 'SUCCESS' },
@@ -111,8 +139,78 @@ export async function processRidePayment({
   amount,
   simulateFailure = false,
 }) {
-  if (!isDbConnected()) {
+  if (!isDbConnected() && env.nodeEnv === 'production') {
     throw new AppError(503, 'DB_UNAVAILABLE', 'Database connection is required for payment processing');
+  }
+
+  if (!isDbConnected()) {
+    const db = readLocalDb();
+    const ride = db.rides.find((r) => String(r._id) === String(rideId));
+    if (!ride) throw new AppError(404, 'NOT_FOUND', `Ride ${rideId} not found`);
+    if (ride.status !== 'COMPLETED') {
+      throw new AppError(409, 'INVALID_STATE_TRANSITION', `Cannot pay for ride in status ${ride.status}`);
+    }
+    const method = paymentMethod || ride.paymentMethod || 'CASH';
+    if (!PAYMENT_METHODS.includes(method)) {
+      throw new AppError(400, 'VALIDATION_ERROR', `paymentMethod must be one of: ${PAYMENT_METHODS.join(', ')}`);
+    }
+    if (ride.paymentStatus === 'PAID') {
+      throw new AppError(409, 'ALREADY_PAID', 'Ride has already been paid');
+    }
+    const authoritativeAmount = Number(ride.finalFare ?? ride.fare);
+    if (simulateFailure) {
+      ride.paymentStatus = 'FAILED';
+      ride.paymentMethod = method;
+      writeLocalDb(db);
+      throw new AppError(402, 'PAYMENT_FAILED', 'Payment processing failed');
+    }
+
+    let transaction = null;
+    if (method === 'WALLET') {
+      const debitRes = await debitWallet({
+        userId: ride.riderId,
+        role: 'RIDER',
+        amount: authoritativeAmount,
+        type: 'RIDE_PAYMENT',
+        paymentMethod: 'WALLET',
+        description: `Wallet payment for ride ${ride._id}`,
+        idempotencyKey: `ride_pay_${ride._id}`,
+        rideId: ride._id,
+        riderId: ride.riderId,
+        captainId: ride.captainId,
+      });
+      transaction = debitRes.transaction;
+    } else {
+      const freshDb = readLocalDb();
+      transaction = {
+        _id: newLocalId(),
+        userId: String(ride.riderId),
+        rideId: String(ride._id),
+        riderId: String(ride.riderId),
+        captainId: ride.captainId ? String(ride.captainId) : null,
+        type: 'RIDE_PAYMENT',
+        direction: 'DEBIT',
+        amount: authoritativeAmount,
+        paymentMethod: method,
+        status: 'SUCCESS',
+        idempotencyKey: `ride_pay_${ride._id}`,
+        description: `${method} payment for ride ${ride._id}`,
+        createdAt: new Date().toISOString(),
+      };
+      freshDb.transactions.push(transaction);
+      writeLocalDb(freshDb);
+    }
+
+    const updatedDb = readLocalDb();
+    const targetRide = updatedDb.rides.find((r) => String(r._id) === String(rideId));
+    targetRide.paymentStatus = 'PAID';
+    targetRide.paymentMethod = method;
+    targetRide.paidAt = new Date().toISOString();
+    targetRide.updatedAt = targetRide.paidAt;
+    writeLocalDb(updatedDb);
+
+    await settleCaptainEarningForCompletedRide({ ride: targetRide });
+    return { ride: targetRide, transaction };
   }
 
   const ride = await Ride.findById(rideId);
