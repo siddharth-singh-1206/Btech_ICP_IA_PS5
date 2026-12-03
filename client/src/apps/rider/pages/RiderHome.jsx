@@ -5,6 +5,8 @@ import DropSelector from '../components/DropSelector.jsx';
 import RouteMap from '../components/RouteMap.jsx';
 import {
   formatCoordinates,
+  formatDistanceKm,
+  formatDurationMin,
   isValidPoint,
   reverseGeocode,
   searchLocations,
@@ -213,9 +215,15 @@ export default function RiderHome() {
         await resolveAndSetPickup(point);
         setIsLocating(false);
       },
-      () => {
+      (err) => {
         setIsLocating(false);
-        setPickupError('Location permission denied or unavailable. Tap the map to set pickup.');
+        if (err?.code === 1) {
+          setPickupError('Location permission denied. Enable GPS or tap the map to set pickup.');
+        } else if (err?.code === 3) {
+          setPickupError('Location request timed out. Tap the map or search your pickup.');
+        } else {
+          setPickupError('Current location unavailable. Tap the map to set pickup.');
+        }
       },
       { enableHighAccuracy: true, timeout: 10000 }
     );
@@ -340,6 +348,32 @@ export default function RiderHome() {
             onDropDragEnd={resolveAndSetDrop}
             onMapClick={handleMapClick}
           />
+
+          {/* Tap-to-Set Mode Pill */}
+          <div className="absolute top-3 left-3 z-10 inline-flex items-center rounded-full bg-[#FFFFFF]/95 border border-neutral-300 shadow-md p-1 text-[11px] font-semibold">
+            <button
+              type="button"
+              onClick={() => setActiveField('pickup')}
+              className={`px-2.5 py-1 rounded-full transition ${
+                activeField === 'pickup'
+                  ? 'bg-[#16A34A] text-[#FFFFFF]'
+                  : 'text-neutral-600 hover:text-[#111111]'
+              }`}
+            >
+              Tap: Pickup
+            </button>
+            <button
+              type="button"
+              onClick={() => setActiveField('drop')}
+              className={`px-2.5 py-1 rounded-full transition ${
+                activeField === 'drop'
+                  ? 'bg-[#111111] text-[#FFD400]'
+                  : 'text-neutral-600 hover:text-[#111111]'
+              }`}
+            >
+              Tap: Drop
+            </button>
+          </div>
 
           {/* Floating Locate Me Button */}
           <button
@@ -480,8 +514,8 @@ export default function RiderHome() {
                   }`}
                 >
                   <div className="flex items-center justify-between font-semibold">
-                    <span>Distance: {routeInfo.distanceKm} km</span>
-                    <span>ETA: {routeInfo.durationMin} min</span>
+                    <span>Distance: {formatDistanceKm(routeInfo.distanceKm)}</span>
+                    <span>ETA: {formatDurationMin(routeInfo.durationMin)}</span>
                   </div>
                   {routeInfo.isFallback && routeInfo.warning && (
                     <p className="mt-1 text-[11px] text-neutral-700">{routeInfo.warning}</p>
